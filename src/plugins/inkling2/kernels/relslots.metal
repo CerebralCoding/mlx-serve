@@ -2,9 +2,9 @@
 // slot's K, V and K's strides are a buffer each, and a kernel takes 31). grid (splits * 32 NSG, HKV, NS), threadgroup
 // (32 NSG, 1, 1): slot z, KV head y, keys [first + x * KB, + KB) of that slot, its G = HQ / HKV query heads sharing
 // each key's K/V read; SIMD groups take the keys in turn, a lane D / 32 columns (all of D under 32 lanes), f32 math.
-// q [1, NS, HQ, D] and rel [1, NS, HQ, R] (T), the slots' rows and bias rows; sinks [1, NS, HQ] f32; k0..k7, v0..v7
-// [1, HKV, keys, D] (T, k's strides for both), slot i's row at its last key; KEYS [NS] i32; scale. WINDOW > 0 keeps
-// the keys fewer than WINDOW behind a row. PART [splits, NS * HQ, D] and ML [splits, NS * HQ, 2] f32 as relsplit's.
+// q [1, NS, HQ, D] and rel [1, NS, HQ, R] (T; or per-key bias [1, NS, HQ, S + 1] when KEY_BIAS), the slots' rows and
+// bias rows; sinks [1, NS, HQ] f32; k0..k7, v0..v7 [1, HKV, keys, D] (T, k's strides for both; with OWN, slot 7 holds
+// the shared-visit self K/V across up to 7 slots); KEYS [NS] i32; scale. WINDOW > 0 keeps keys < WINDOW behind a row.
 constexpr float LOG2E = 1.4426950408889634f;
 constexpr int G = HQ / HKV;
 constexpr int DL = (D + 31) / 32;

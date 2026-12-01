@@ -4563,8 +4563,7 @@ test "inkling2 share_global_kv: zero-copy kernels match reference across prefill
     const cache_ops = @import("../../sdk/kv/cache_ops.zig").For(@import("../../sdk/kv/cache_ops.zig").Entry);
     const kv_quant = @import("../../sdk/blocks/attention/kv_quant.zig");
 
-    // 1. Full tiny looped model: verify shared visits keep 0 KV rows + own conv states on CPU and GPU,
-    // and GPU batched decode matches GPU solo decode.
+    // 1. Full tiny looped model: verify shared visits keep 0 KV rows + own conv states on CPU and GPU.
     var f_arena = std.heap.ArenaAllocator.init(a);
     defer f_arena.deinit();
     const far = f_arena.allocator();

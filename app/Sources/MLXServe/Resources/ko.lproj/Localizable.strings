@@ -2507,4 +2507,4 @@
 "Off (Default)" = "끔(기본값)";
 "Custom (kept)" = "사용자 지정(유지됨)";
 "Share global KV (lossy)" = "전역 KV 공유(손실)";
-"Reuses the final loop pass's global KV cache across earlier passes, cutting global KV memory by 3x. Slightly changes numerics." = "마지막 루프 패스의 전역 KV 캐시를 이전 패스에서 재사용하여 전역 KV 메모리를 3분의 1로 줄입니다. 수치가 약간 달라질 수 있습니다.";
+"Reuses the final loop pass's global KV cache across earlier passes, cutting total global KV memory in half (3x on core global layers). Slightly changes numerics." = "마지막 루프 패스의 전역 KV 캐시를 이전 패스에서 재사용하여 전체 전역 KV 메모리를 절반으로 줄입니다(코어 전역 레이어 3배 절감). 수치가 약간 달라질 수 있습니다.";

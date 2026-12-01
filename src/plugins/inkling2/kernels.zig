@@ -627,7 +627,8 @@ pub fn relativeNaxOwn(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Ar
     if (own) |o| {
         if (ops.dtype(o[0]) != dt or ops.dtype(o[1]) != dt) return null;
         // MLX binds small inputs (< 4 KB) in `constant` address space, incompatible with `device` NAX tensors.
-        if (ops.shape(k)[2] * @as(c_int, @intCast(cfg.num_key_value_heads)) * hd * 2 < 4096) return null;
+        const kv_row_bytes = @as(u64, cfg.num_key_value_heads) * @as(u64, cfg.head_dim) * 2;
+        if (@as(u64, @intCast(ops.shape(k)[2])) * kv_row_bytes < 4096 or @as(u64, @intCast(ops.shape(o[0])[2])) * kv_row_bytes < 4096) return null;
     }
     if (!mlx.streamIsGpu(g.s) or !enabled() or !@import("../../mlx/device.zig").naxAvailable()) return null;
     const s = ops.shape(q_rows)[1];
@@ -1081,7 +1082,8 @@ fn splitReadNaxImpl(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*co
                 if (ops.dtype(k) != dt or ops.dtype(v) != dt) return null;
                 const cached = ops.shape(k)[2];
                 // MLX binds small inputs (< 4 KB) in Metal `constant` address space, incompatible with `device` NAX tensors.
-                if (cached * kv_heads * hd * 2 < 4096 or s * kv_heads * hd * 2 < 4096) return null;
+                const kv_row_bytes = @as(u64, @intCast(kv_heads)) * @as(u64, @intCast(hd)) * 2;
+                if (@as(u64, @intCast(cached)) * kv_row_bytes < 4096 or @as(u64, @intCast(s)) * kv_row_bytes < 4096) return null;
                 cached_arr[i] = cached;
                 keys[i] = cached + own_rows;
                 first[i] = if (window > 0) @max(0, keys[i] - s - window + 1) else 0;
@@ -1324,7 +1326,7 @@ pub const Open = struct { g: *Graph, k: Array = .{}, v: Array = .{}, window: Arr
 pub fn commitPaths(c: *block.Ctx, cfg: *const Config, opens: []const Open, paths: []const []const u32) !void {
     const n = paths.len;
     const kt: usize = @intCast(cfg.sconv_kernel);
-    const per: usize = @intCast(@divExact(ops.shape(opens[0].k)[2], @as(c_int, @intCast(n))));
+    const per: usize = @intCast(ops.shape(opens[0].window)[1] - @as(c_int, @intCast(kt - 1)));
     var kv_idx: [max_slots * open_rows]i32 = undefined;
     var conv_idx: [max_slots * 8]i32 = undefined;
     var from: [max_slots]c_int = undefined;
@@ -1407,6 +1409,7 @@ fn attend(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*const la
             return if (raw) attn else gated(g, attn, p.gate, 1);
         }
         const dv = kv.dense(view);
+        if (dv.k.ctx == null or ops.shape(dv.k)[2] != offset) return error.Inkling2KvView;
         if (slotsRuns(g, cfg, ops.dtype(p.q), &.{dv.k}, &.{dv.v})) {
             const sink_rows = try g.contiguous(try g.astype(sinks, .float32));
             return slotsReadOwn(g, consts, try g.reshape(p.q, &.{ 1, 1, heads, hd }), &.{dv.k}, &.{dv.v}, .{ p.k, p.v }, try g.reshape(p.bias, &.{ 1, 1, heads, offset + 1 }), sink_rows, 0, p.gate, true, raw);

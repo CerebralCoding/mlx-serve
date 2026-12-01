@@ -265,11 +265,17 @@ fn mergeFusedSinks(s: mlx.mlx_stream, m_b: mlx.mlx_array, l_b: mlx.mlx_array, o_
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DV", os[2]));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "HAS_SINK", @intFromBool(sinks != null)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "HAS_SELF", @intFromBool(tail != null)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GQA", gqa));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GQA", if (tail != null) gqa else 1));
     const dummy = mlx.mlx_array_new_data(&[_]f32{0}, &[_]c_int{1}, 1, .float32);
     defer _ = mlx.mlx_array_free(dummy);
-    const scl = mlx.mlx_array_new_data(&[_]f32{scale}, &[_]c_int{1}, 1, .float32);
-    defer _ = mlx.mlx_array_free(scl);
+    var scl_owned: ?mlx.mlx_array = null;
+    defer if (scl_owned) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const scl = if (tail != null) blk: {
+        scl_owned = mlx.mlx_array_new_data(&[_]f32{scale}, &[_]c_int{1}, 1, .float32);
+        break :blk scl_owned.?;
+    } else dummy;
     const t = tail orelse SelfTail{ .k = dummy, .v = dummy, .bias = dummy };
     const inputs_arr = [_]mlx.mlx_array{ m_b, l_b, o_b, sinks orelse dummy, q_self orelse dummy, t.k, t.v, t.bias, scl };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);

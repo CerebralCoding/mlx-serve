@@ -1,8 +1,9 @@
 // Inkling 2, a prompt's rows: causal flash attention under the relative bias and a sink logit per row, no mask
 // built. Ported from mlx-lm's `relative_attention` (`mlx_lm/models/inkling2/kernels.py`, MIT; see NOTICE).
-// q [B, HQ, L, D] and k, v [B, HKV, S, D] (T, any strides over a unit last axis), the queries at the last L keys;
+// q [B, HQ, L, D] and k, v [B, HKV, SC, D] + kb, vb [B, HKV, S - SC, D] (T, any strides over a unit last axis;
+// when SC == S only k/v are read), the queries at the last L keys;
 // rel [B, L, HQ, R] (T) each row's bias at the distances below R; sinks [B, L, HQ] f32; key_start [B] i32 the first
-// key each batch row may read; sizes = { L, S }; scale the logit scale; GATE [B * L * HQ * D] f32 (used when GATED).
+// key each batch row may read; sizes = { L, S, SC }; scale the logit scale; GATE [B * L * HQ * D] f32 (when GATED).
 // WINDOW > 0 keeps the keys fewer than WINDOW behind a row. Global layers run a plain loop past distance R.
 // grid (ceil(L / BQ) * TG, HQ, B), threadgroup (TG, 1, 1): a threadgroup takes BQ queries of one head, 8 per SIMD
 // group, against BK keys at a time, as 8x8 fragments. out [B, L, HQ, D] (T), or [B, L, HQ * D] when GATED.

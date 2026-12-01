@@ -2575,4 +2575,4 @@
 "Off (Default)" = "关闭（默认）";
 "Custom (kept)" = "自定义（保留）";
 "Share global KV (lossy)" = "共享全局 KV（有损）";
-"Reuses the final loop pass's global KV cache across earlier passes, cutting global KV memory by 3x. Slightly changes numerics." = "在较早循环轮次中复用最后一轮的全局 KV 缓存，将全局 KV 内存降至三分之一。会略微改变数值结果。";
+"Reuses the final loop pass's global KV cache across earlier passes, cutting total global KV memory in half (3x on core global layers). Slightly changes numerics." = "在较早循环轮次中复用最后一轮的全局 KV 缓存，将总全局 KV 内存减半（核心全局层减少至三分之一）。会略微改变数值结果。";

@@ -329,10 +329,20 @@ pub fn applyLayout(c: *ModelConfig, table: *const abi.ModelTable, p: *const abi.
     for (buf[0..n], 0..) |l, i| {
         if (l.kind == .sliding and (window == 0 or l.window < window)) window = l.window;
         c.layer_is_global[i] = l.kind == .full;
-        if (l.kv_source >= 0) {
-            c.num_kv_shared_layers += 1;
+        if (l.kv_source >= 0) c.num_kv_shared_layers += 1;
+    }
+    if (c.num_kv_shared_layers > 0) {
+        const suffix_start = n -| c.num_kv_shared_layers;
+        var non_suffix = false;
+        for (buf[0..n], 0..) |l, i| {
+            if (l.kv_source >= 0 and i < suffix_start) {
+                non_suffix = true;
+                break;
+            }
+        }
+        if (non_suffix) {
             c.has_explicit_kv_shared = true;
-            c.layer_kv_shared[i] = true;
+            for (buf[0..n], 0..) |l, i| c.layer_kv_shared[i] = l.kv_source >= 0;
         }
     }
     if (window == 0) return;

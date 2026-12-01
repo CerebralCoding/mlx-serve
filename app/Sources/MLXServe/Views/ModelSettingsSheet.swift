@@ -303,7 +303,7 @@ struct ModelSettingsSheet: View {
                     Text("On").font(.app(.body)).tag(1)
                     Text("Off").font(.app(.body)).tag(0)
                 }
-                .help("Reuses the final loop pass's global KV cache across earlier passes, cutting global KV memory by 3x. Slightly changes numerics.")
+                .help("Reuses the final loop pass's global KV cache across earlier passes, cutting total global KV memory in half (3x on core global layers). Slightly changes numerics.")
                 }
                 if !engineChoices.isEmpty {
                 Picker("Engine", selection: Binding(
