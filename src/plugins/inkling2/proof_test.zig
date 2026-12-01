@@ -4746,6 +4746,185 @@ test "inkling2 share_global_kv: zero-copy kernels match reference across prefill
     }
 }
 
+// Bar: under `share_global_kv: true`, batched decode (CPU solo parity + GPU slot-order invariance), multi-slot
+// speculative open verify + `commitPaths`, and LoopCD (`hidden` and `logits`) keep shared visits 5, 9 empty while
+// preserving per-visit conv states and unshared LoopCD reference visits 16, 17.
+test "inkling2 share_global_kv: batched decode, open verify, and LoopCD" {
+    const a = testing.allocator;
+    const run_mod = @import("../../sdk/bases/run.zig");
+    var f_arena = std.heap.ArenaAllocator.init(a);
+    defer f_arena.deinit();
+    const far = f_arena.allocator();
+    const fix = try plugin.conformanceFixture(far);
+
+    // 1. CPU batched decode matches solo decode; shared visits 5, 9 stay empty.
+    {
+        var pack = try conformance.Loaded.openWith(testing.io, far, plugin.plugin.name, &plugin.table, fix, .{ .settings = "{\"share_global_kv\":true}" });
+        defer pack.close();
+        const lens = [_]usize{ 5, 9, 14 };
+        var alone: Slots = .{};
+        defer alone.deinit();
+        var slots: Slots = .{};
+        defer slots.deinit();
+        try alone.init(a, &pack, lens);
+        try slots.init(a, &pack, lens);
+        for (0..2) |round| {
+            var want: [lens.len * VOCAB]f32 = undefined;
+            for (lens, 0..) |n, i| {
+                const row = try step(a, &pack, &alone.caches[i], prompt[n + round ..][0..1], n + round, .last_row);
+                defer a.free(row);
+                @memcpy(want[i * VOCAB ..][0..VOCAB], row);
+            }
+            const got = try slots.next(a, &pack, lens, round);
+            defer a.free(got);
+            try expectRows(got, &want);
+        }
+        for (&slots.caches, lens) |c, n| {
+            try testing.expectEqual(@as(u64, 0), c.layers[5].rows);
+            try testing.expectEqual(@as(u64, 0), c.layers[9].rows);
+            try testing.expectEqual(@as(u64, n + 2), c.layers[13].rows);
+            for (c.layers) |l| try testing.expect(l.conv.ctx != null);
+        }
+    }
+
+    // 2. LoopCD ("hidden" and "logits") combined with `share_global_kv: true` on CPU and GPU.
+    for (streams()) |gpu| {
+        for ([_]struct { settings: []const u8, visits: u32 }{
+            .{ .settings = "{\"share_global_kv\":true,\"loopcd\":\"hidden\"}", .visits = 16 },
+            .{ .settings = "{\"share_global_kv\":true,\"loopcd\":\"logits\"}", .visits = 18 },
+        }) |case| {
+            var pack = try conformance.Loaded.openWith(testing.io, far, plugin.plugin.name, &plugin.table, fix, .{ .gpu = gpu, .settings = case.settings });
+            defer pack.close();
+            try testing.expectEqual(case.visits, pack.parsed.shell.num_hidden_layers);
+            var cache = try test_cache.TestCache.init(a, case.visits);
+            defer cache.deinit();
+            const r0 = try step(a, &pack, &cache, prompt[0..10], 0, .last_row);
+            defer a.free(r0);
+            const r1 = try step(a, &pack, &cache, prompt[10..11], 10, .last_row);
+            defer a.free(r1);
+            for (r1) |x| try testing.expect(std.math.isFinite(x));
+            try testing.expectEqual(@as(u64, 0), cache.layers[5].rows);
+            try testing.expectEqual(@as(u64, 0), cache.layers[9].rows);
+            try testing.expectEqual(@as(u64, 11), cache.layers[13].rows);
+            // Reference coda visits (16, 17 under loopcd="logits") stay unshared and populated.
+            if (case.visits == 18) {
+                try testing.expectEqual(@as(u64, 11), cache.layers[16].rows);
+                try testing.expectEqual(@as(u64, 11), cache.layers[17].rows);
+            }
+            for (cache.layers) |l| try testing.expect(l.conv.ctx != null);
+        }
+    }
+
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return;
+
+    // 3. GPU batched decode slot-order invariance + 3-slot open verify and `commitPaths` under `share_global_kv: true`.
+    var gpu_pack = try conformance.Loaded.openWith(testing.io, far, plugin.plugin.name, &plugin.table, fix, .{ .gpu = true, .settings = "{\"share_global_kv\":true}" });
+    defer gpu_pack.close();
+    const m: *plugin.Loaded = @ptrCast(@alignCast(gpu_pack.model));
+    const visits = gpu_pack.parsed.shell.num_hidden_layers;
+
+    {
+        const runs = [_][3]usize{ .{ 5, 9, 14 }, .{ 14, 5, 9 }, .{ 7, 11, 5 } };
+        var slots: [runs.len]Slots = @splat(.{});
+        defer for (&slots) |*x| x.deinit();
+        for (&slots, runs) |*x, lens| try x.init(a, &gpu_pack, lens);
+        for (0..2) |round| {
+            var rows: [runs.len][]f32 = undefined;
+            var made: usize = 0;
+            defer for (rows[0..made]) |r| a.free(r);
+            for (&slots, runs, 0..) |*x, lens, r| {
+                rows[r] = try x.next(a, &gpu_pack, lens, round);
+                made = r + 1;
+            }
+            for (runs[1..], rows[1..]) |lens, got| for (lens, 0..) |n, i| {
+                const j = std.mem.indexOfScalar(usize, &runs[0], n) orelse continue;
+                try expectSameRow(got[i * VOCAB ..][0..VOCAB], rows[0][j * VOCAB ..][0..VOCAB]);
+            };
+        }
+        for (&slots) |*x| for (&x.caches) |c| {
+            try testing.expectEqual(@as(u64, 0), c.layers[5].rows);
+            try testing.expectEqual(@as(u64, 0), c.layers[9].rows);
+        };
+    }
+
+    {
+        const splits = [_]usize{ 9, 12, 5 };
+        const kept = [_]usize{ 3, 1, 4 };
+        const width: usize = 4;
+        var caches: [3]test_cache.TestCache = undefined;
+        var alone: [3]test_cache.TestCache = undefined;
+        for (&caches, &alone, splits) |*c, *l, split| {
+            c.* = try test_cache.TestCache.init(a, visits);
+            l.* = try test_cache.TestCache.init(a, visits);
+            a.free(try step(a, &gpu_pack, c, prompt[0..split], 0, .last_row));
+            a.free(try step(a, &gpu_pack, l, prompt[0..split], 0, .last_row));
+        }
+        defer for (&caches, &alone) |*c, *l| {
+            c.deinit();
+            l.deinit();
+        };
+        var g = ops.Graph.init(a, m.base.s);
+        defer g.deinit();
+        const opens = try a.alloc(kernels.Open, visits);
+        defer a.free(opens);
+        @memset(opens, .{ .g = &g });
+        var sp: plugin.Spec = .{ .visits = &.{}, .keep = 4 };
+        defer {
+            m.base.weights.spec = null;
+            for ([_]mlx.mlx_array{ sp.ring, sp.held }) |x| if (x.ctx != null) {
+                _ = mlx.mlx_array_free(x);
+            };
+        }
+        m.base.weights.spec = &sp;
+        var tokens: [3 * width]u32 = undefined;
+        var positions: [3]u32 = undefined;
+        for (splits, 0..) |split, i| {
+            @memcpy(tokens[i * width ..][0..width], prompt[split .. split + width]);
+            positions[i] = @intCast(split);
+        }
+        sp.opens = opens;
+        const rows = try groupStep(a, &gpu_pack, &caches, &tokens, &positions, width);
+        defer a.free(rows);
+        sp.opens = null;
+        for (splits, 0..) |split, i| {
+            try testing.expectEqual(@as(u64, split), test_cache.ops.len(caches[i].handle(), 0));
+            try testing.expectEqual(@as(u64, 0), caches[i].layers[5].rows);
+            try testing.expectEqual(@as(u64, 0), caches[i].layers[9].rows);
+            const opens_alone = try a.alloc(kernels.Open, visits);
+            defer a.free(opens_alone);
+            @memset(opens_alone, .{ .g = &g });
+            sp.opens = opens_alone;
+            const want_rows = try step(a, &gpu_pack, &alone[i], prompt[split .. split + width], split, .all_rows);
+            defer a.free(want_rows);
+            sp.opens = null;
+            try testing.expect(parity.qwen4CompareRows(rows[i * width * VOCAB ..][0 .. width * VOCAB], want_rows, width, VOCAB).min_cos > 0.999);
+        }
+        var h: [3]abi.Handle = undefined;
+        for (&h, &caches) |*x, *c| x.* = c.handle();
+        const r: run_mod.Run = .{ .mode = .verify, .rows = 1, .slots = 3, .positions = &positions, .caches = &h, .cache_ops = &test_cache.ops };
+        var ctx = r.ctx(&g, &m.base.shared);
+        try kernels.commitPaths(&ctx, &m.base.weights.body.cfg, opens, &.{ chain_rows[0..kept[0]], chain_rows[0..kept[1]], chain_rows[0..kept[2]] });
+        for (splits, kept, 0..) |split, keep, i| {
+            try testing.expectEqual(@as(u64, 0), caches[i].layers[5].rows);
+            try testing.expectEqual(@as(u64, 0), caches[i].layers[9].rows);
+            try testing.expectEqual(@as(u64, split + keep), caches[i].layers[13].rows);
+            var serial = try test_cache.TestCache.init(a, visits);
+            defer serial.deinit();
+            a.free(try step(a, &gpu_pack, &serial, prompt[0..split], 0, .last_row));
+            a.free(try step(a, &gpu_pack, &serial, prompt[split .. split + keep], split, .last_row));
+            const want = try step(a, &gpu_pack, &serial, prompt[split + keep .. split + keep + 1], split + keep, .last_row);
+            defer a.free(want);
+            const got = try step(a, &gpu_pack, &caches[i], prompt[split + keep .. split + keep + 1], split + keep, .last_row);
+            defer a.free(got);
+            const cmp = parity.qwen4CompareRows(got, want, 1, VOCAB);
+            if (!(cmp.min_cos > 0.999)) {
+                std.debug.print("[share_global_kv open verify] i={d} split={d} keep={d} min_cos={d:.6} argmax={d}\n", .{ i, split, keep, cmp.min_cos, cmp.argmax_agree });
+            }
+            try testing.expect(cmp.min_cos > 0.999);
+        }
+    }
+}
+
 test "inkling2 share_global_kv: real pack zero-copy end-to-end (INKLING2_PACK)" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const dir = std.mem.span(@import("../../env.zig").named("INKLING2_PACK") orelse return error.SkipZigTest);
@@ -4946,5 +5125,90 @@ test "inkling2 share_global_kv: real pack zero-copy end-to-end (INKLING2_PACK)" 
             rounds_run, gen.items.len, @as(f64, @floatFromInt(total_acc)) / @as(f64, @floatFromInt(@max(rounds_run, 1))), txt[tail_s..],
         });
         try testing.expect(std.mem.indexOf(u8, txt, "223") != null);
+
+        // Multi-slot DFlash2 group rounds (`step_group`, 4 concurrent slots) on dense and 4-bit KV under `share_global_kv: true`.
+        if (nd.step_group) |step_group| {
+            const B = 4;
+            const lens = [B]usize{ 24, 30, 36, 42 };
+            const gens = [B]usize{ 13, 17, 20, 24 };
+            for ([_]EngineCache.KVQuantConfig{ .dense, EngineCache.KVQuantConfig.affine(4) }, 0..) |kvq, arm| {
+                const base: u32 = @intCast(700 + 100 * arm);
+                var want: [B][24]u32 = undefined;
+                var step_logits: [B][24][]f32 = undefined;
+                for (0..B) |i| {
+                    const plain = try EngineCache.create(n_layers, kvq);
+                    defer plain.destroy();
+                    const sl = base + @as(u32, @intCast(i));
+                    step_logits[i][0] = try plain.forward(rel.m, a, quokka_def[0..lens[i]], 0, sl);
+                    want[i][0] = argmaxOf(step_logits[i][0]);
+                    for (1..gens[i]) |step_i| {
+                        step_logits[i][step_i] = try plain.forward(rel.m, a, want[i][step_i - 1 .. step_i], @intCast(lens[i] + step_i - 1), sl);
+                        want[i][step_i] = argmaxOf(step_logits[i][step_i]);
+                    }
+                }
+                var caches: [B]*EngineCache = undefined;
+                var made: usize = 0;
+                defer for (caches[0..made]) |ec| ec.destroy();
+                var t1: [B]u32 = undefined;
+                var gpos: [B]u32 = undefined;
+                for (0..B) |i| {
+                    caches[i] = try EngineCache.create(n_layers, kvq);
+                    made += 1;
+                    t1[i] = argmaxOf(try caches[i].forward(rel.m, a, quokka_def[0..lens[i]], 0, base + 50 + @as(u32, @intCast(i))));
+                    gpos[i] = @intCast(lens[i]);
+                }
+                var got: [B][24]u32 = undefined;
+                var got_n: [B]usize = @splat(0);
+                var gr: usize = 0;
+                while (gr < 64) : (gr += 1) {
+                    var fs: [B]abi.Forward = undefined;
+                    var outs: [B]abi.ForwardOut = @splat(.{});
+                    var lane: [B]usize = undefined;
+                    var hs: [B]abi.Handle = undefined;
+                    var ss: [B]u32 = undefined;
+                    var n: usize = 0;
+                    for (0..B) |i| if (got_n[i] < gens[i]) {
+                        hs[n] = caches[i].slot.handle();
+                        ss[n] = base + 50 + @as(u32, @intCast(i));
+                        const left: u32 = @intCast(gens[i] - got_n[i]);
+                        fs[n] = .{ .mode = .verify, .rows = 1, .tokens = .of(t1[i .. i + 1]), .slots = .of(ss[n .. n + 1]), .positions = .of(gpos[i .. i + 1]), .caches = .of(hs[n .. n + 1]), .cache_ops = &EngineCache.cache_ops.ops, .accept_cap = left - 1 };
+                        lane[n] = i;
+                        n += 1;
+                    };
+                    if (n == 0) break;
+                    if (n == 1 and fs[0].accept_cap == 0) {
+                        got[lane[0]][got_n[lane[0]]] = t1[lane[0]];
+                        got_n[lane[0]] += 1;
+                        continue;
+                    }
+                    try testing.expect(step_group(rel.m, &fs, &outs, @intCast(n)).isOk());
+                    for (lane[0..n], outs[0..n]) |i, o| {
+                        const r = o.round;
+                        @memcpy(got[i][got_n[i]..][0..r.n], r.tokens[0..r.n]);
+                        got_n[i] += r.n;
+                        t1[i] = r.next_token;
+                        gpos[i] = @intCast(r.position);
+                    }
+                }
+                for (0..B) |i| {
+                    try testing.expectEqual(gens[i], got_n[i]);
+                    for (0..n_layers) |v| {
+                        try testing.expect(caches[i].entries[v].initialized);
+                        if (cfg.kvSource(@intCast(v)) != v) {
+                            try testing.expect(!caches[i].kv.entries[v].initialized);
+                        } else {
+                            try testing.expect(caches[i].kv.entries[v].initialized);
+                        }
+                    }
+                    var same: usize = 0;
+                    while (same < gens[i] and want[i][same] == got[i][same]) same += 1;
+                    if (same < gens[i]) {
+                        try testing.expect(same >= 1);
+                        const lg = step_logits[i][same];
+                        try testing.expect(lg[want[i][same]] - lg[got[i][same]] <= 0.01 * @abs(lg[want[i][same]]));
+                    }
+                }
+            }
+        }
     };
 }

@@ -1476,9 +1476,10 @@ fn attendOpen(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*cons
         const sink_rows = if (solo) sinks else try g.sliceAxis(sinks, 1, at, at + s);
         const gate_rows = if (solo) p.gate else try g.sliceAxis(p.gate, 0, at * heads * hd, (at + s) * heads * hd);
         const own = [2]Array{ if (solo) p.k else try g.sliceAxis(p.k, 2, at, at + s), if (solo) p.v else try g.sliceAxis(p.v, 2, at, at + s) };
-        // The cache is read where it lies; a read the split kernel does not serve joins the rows to a copy of it.
+        // The cache is read where it lies; shared visits stay zero-copy through `readRowsOwn`.
         outs[i] = if (try splitReadNax(g, L, cfg, q, rel_states, sink_rows, cached[0], cached[1], own, offset, gate_rows)) |read| read else if (try splitRead(g, L, cfg, q, rel_states, sink_rows, cached[0], cached[1], own, offset, gate_rows)) |read| read else blk: {
             const slot_p: Prep = .{ .q = q, .k = own[0], .v = own[1], .gate = gate_rows, .bias = p.bias, .rel = rel_states };
+            if (kv_layer != c.layer) break :blk try readRowsOwn(g, L, cfg, consts, &slot_p, sink_rows, cached[0], cached[1], own, offset, s);
             break :blk try readRows(g, L, cfg, &slot_p, sink_rows, try g.concat(&.{ cached[0], own[0] }, 2), try g.concat(&.{ cached[1], own[1] }, 2), offset, s);
         };
     }

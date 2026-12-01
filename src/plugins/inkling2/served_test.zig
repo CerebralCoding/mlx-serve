@@ -112,3 +112,80 @@ test "inkling2 pack: a prompt restored from the prefix cache decodes from the lo
     try testing.expect(at <= 220);
     try expectSame("a shared-prefix prompt's repeat", at, &shared, &try warm(&xfm, &other, &hc, &at));
 }
+
+// Bar: with `share_global_kv: true`, HotPrefixCache checkpoint restore + warm continuation matches the cold run
+// bit-for-bit on dense bf16 and 4-bit KV (including non-multiple-of-32 shared-prefix backoff), while shared core
+// global visits (11, 17, 23, 29) stay unallocated in the KV cache and all 48 conv states stay initialized.
+test "inkling2 pack: share_global_kv prefix cache restore matches cold run bit for bit, dense and 4-bit KV (INKLING2_PACK)" {
+    const dir = env.get(.INKLING2_PACK) orelse return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const plugin = @import("plugin.zig");
+    const plugin_config = @import("../../engines/mlx/plugin/config.zig");
+    const FsPackDir = @import("../../host/registry/pack_dir.zig").FsPackDir;
+    const KVCache = @import("../../engines/mlx/kv/cache.zig").KVCache;
+    const KVQuantConfig = @import("../../engines/mlx/cache/kv_quant.zig").KVQuantConfig;
+
+    var fs = try FsPackDir.open(testing.io, std.mem.span(dir));
+    defer fs.close();
+    const pd = fs.packDir();
+    const buf = try a.alloc(u8, 1 << 20);
+    defer a.free(buf);
+    var why: @import("../../abi/plugin.zig").Verdict = .{};
+    const raw = pd.readFile("config.json", buf, &why) orelse return error.ConfigUnreadable;
+    var cfg = blk: {
+        const b = try a.create(plugin_config.Binding);
+        b.* = .{ .table = &plugin.table };
+        errdefer b.destroy(a);
+        try testing.expect(plugin.table.parse(&pd, .of(raw), .of("{\"share_global_kv\":true}"), null, false, &b.parsed).isOk());
+        b.readBillTerms();
+        break :blk plugin_config.adapted(b);
+    };
+    defer cfg.deinit(a);
+    try testing.expect(cfg.has_explicit_kv_shared);
+    for ([_]u32{ 11, 17, 23, 29 }) |v| try testing.expect(cfg.isKvSharedLayer(v));
+    for ([_]u32{ 35, 41 }) |v| try testing.expect(!cfg.isKvSharedLayer(v));
+
+    var xfm = try driver.load(testing.io, a, &cfg, std.mem.span(dir), mlx.gpuStream());
+    defer xfm.deinit();
+
+    var ids: [1430]u32 = undefined;
+    for (&ids, 0..) |*t, i| t.* = @intCast((i * 7919 + 13) % 50000);
+    var other: [1430]u32 = undefined;
+    @memcpy(other[0..220], ids[0..220]);
+    for (other[220..], 220..) |*t, i| t.* = @intCast((i * 104729 + 7) % 50000);
+
+    for ([_]KVQuantConfig{ .dense, KVQuantConfig.affine(4) }) |kvq| {
+        xfm.cache.deinit();
+        xfm.cache = try KVCache.initWithConfig(a, cfg.num_hidden_layers, kvq);
+        var at: usize = 0;
+        for ([_]usize{ 300, ids.len }) |n| {
+            var hc = HotPrefixCache.init(a, 4);
+            defer hc.deinit();
+            const c = try cold(&xfm, ids[0..n], &hc);
+            try expectSame("share_global_kv exact repeat", n, &c, &try warm(&xfm, ids[0..n], &hc, &at));
+            for (0..cfg.num_hidden_layers) |v| {
+                try testing.expect(xfm.ssm_entries.?[v].initialized);
+                if (cfg.isKvSharedLayer(@intCast(v))) {
+                    try testing.expect(!xfm.cache.entries[v].initialized);
+                } else {
+                    try testing.expect(xfm.cache.entries[v].initialized);
+                }
+            }
+        }
+        var hc = HotPrefixCache.init(a, 4);
+        defer hc.deinit();
+        _ = try cold(&xfm, ids[0..231], &hc);
+        const shared = try warm(&xfm, &other, &hc, &at);
+        try testing.expect(at <= 220);
+        try expectSame("share_global_kv shared-prefix repeat", at, &shared, &try warm(&xfm, &other, &hc, &at));
+        for (0..cfg.num_hidden_layers) |v| {
+            try testing.expect(xfm.ssm_entries.?[v].initialized);
+            if (cfg.isKvSharedLayer(@intCast(v))) {
+                try testing.expect(!xfm.cache.entries[v].initialized);
+            } else {
+                try testing.expect(xfm.cache.entries[v].initialized);
+            }
+        }
+    }
+}
