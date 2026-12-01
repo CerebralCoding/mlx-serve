@@ -149,6 +149,9 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
   `logits`/`adaptive` add `coda()` reference entries (`visits()..cacheEntries()`), billed as any visit (`bill_test.zig`).
   A bad value refuses the load by name: a typo must not serve another mode. The app's Model Settings sheet sets the mode
   name (`LoopCdChoice`); a tuned object in the file is kept.
+- **Cross-loop global KV sharing (`share_global_kv`, opt-in lossy)**: earlier core global passes (`11, 17, 23, 29`) read
+  the final pass's global KV cache (`35, 41`) for history and attend their own current-step K/V in place without copying
+  (`relattn_nax`/`relattn` two-source, `relslots OWN=1`, `qkv_merge HAS_SELF=1`), isolating SSD caches via `layout_namespace`.
 
 - **A verify of several slots is ONE forward** (`openGroup`, `Spec.opens`, `NativeDrafter.verify_group`/`finish_group`): blocks stack
   `rows` a slot (shorter ones padded), the conv kernels read `RPS` rows behind each slot's own state, `attendOpen` reads each

@@ -73,6 +73,8 @@ struct ModelOverride: Equatable {
     var engine: String?
     /// `loopcd` as stored: a mode name (`LoopCdChoice`) or a tuned `{mode, omega, ref_pass}` object, kept as written.
     var loopCd: Any?
+    /// `share_global_kv`: reuse the final loop pass's global KV cache across earlier core passes (Inkling 2 Mini; lossy).
+    var shareGlobalKv: Bool?
     /// `chat_template_kwargs`: variables handed to the model's Jinja template
     /// verbatim (`TemplateKwargs` types and names them).
     var templateKwargs: [String: Any] = [:]
@@ -80,13 +82,15 @@ struct ModelOverride: Equatable {
     var extra: [String: Any] = [:]
 
     init(ctxSize: Int? = nil, kvQuant: KvQuantChoice? = nil, mtp: Bool? = nil,
-         mtpAcceptance: MtpAcceptanceChoice? = nil, mtpGreedyTail: Bool? = nil, int8Prefill: Bool? = nil, templateKwargs: [String: Any] = [:]) {
+         mtpAcceptance: MtpAcceptanceChoice? = nil, mtpGreedyTail: Bool? = nil, int8Prefill: Bool? = nil,
+         shareGlobalKv: Bool? = nil, templateKwargs: [String: Any] = [:]) {
         self.ctxSize = ctxSize
         self.kvQuant = kvQuant
         self.mtp = mtp
         self.mtpAcceptance = mtpAcceptance
         self.mtpGreedyTail = mtpGreedyTail
         self.int8Prefill = int8Prefill
+        self.shareGlobalKv = shareGlobalKv
         self.templateKwargs = templateKwargs
     }
 
@@ -118,6 +122,9 @@ struct ModelOverride: Equatable {
         }
         if let e = rest.removeValue(forKey: "engine") { engine = e as? String }
         loopCd = rest.removeValue(forKey: "loopcd")
+        if let sg = rest.removeValue(forKey: "share_global_kv") {
+            if let b = sg as? Bool { shareGlobalKv = b }
+        }
         if let kw = rest.removeValue(forKey: "chat_template_kwargs") as? [String: Any] { templateKwargs = kw }
         if let profile = rest["generation_defaults"] as? [String: Any],
            let data = try? JSONSerialization.data(withJSONObject: profile),
@@ -142,7 +149,7 @@ struct ModelOverride: Equatable {
     }
     /// True when any field the sheet edits is set.
     var hasSettings: Bool {
-        alias != nil || ctxSize != nil || kvQuant != nil || mtp != nil || mtpAcceptance != nil || mtpGreedyTail != nil || drafter != nil || int8Prefill != nil || ane != nil || engine != nil || loopCd != nil
+        alias != nil || ctxSize != nil || kvQuant != nil || mtp != nil || mtpAcceptance != nil || mtpGreedyTail != nil || drafter != nil || int8Prefill != nil || ane != nil || engine != nil || loopCd != nil || shareGlobalKv != nil
             || !templateKwargs.isEmpty || !generationDefaults.rules.isEmpty
     }
     var sortedKwargKeys: [String] { templateKwargs.keys.sorted() }
@@ -160,6 +167,7 @@ struct ModelOverride: Equatable {
         if let ane { out["ane"] = ane }
         if let engine { out["engine"] = engine }
         if let loopCd { out["loopcd"] = loopCd }
+        if let shareGlobalKv { out["share_global_kv"] = shareGlobalKv }
         if !templateKwargs.isEmpty { out["chat_template_kwargs"] = templateKwargs }
         if !generationDefaults.rules.isEmpty { out["generation_defaults"] = generationDefaults.json }
         return out
@@ -193,7 +201,7 @@ struct ModelOverride: Equatable {
 
     static func == (a: ModelOverride, b: ModelOverride) -> Bool {
         a.alias == b.alias && a.ctxSize == b.ctxSize && a.kvQuant == b.kvQuant && a.mtp == b.mtp && a.mtpAcceptance == b.mtpAcceptance && a.mtpGreedyTail == b.mtpGreedyTail && a.drafter == b.drafter
-            && a.int8Prefill == b.int8Prefill && a.ane == b.ane && a.engine == b.engine && (a.loopCd as? NSObject) == (b.loopCd as? NSObject) && a.generationDefaults == b.generationDefaults
+            && a.int8Prefill == b.int8Prefill && a.ane == b.ane && a.engine == b.engine && (a.loopCd as? NSObject) == (b.loopCd as? NSObject) && a.shareGlobalKv == b.shareGlobalKv && a.generationDefaults == b.generationDefaults
             && NSDictionary(dictionary: a.templateKwargs).isEqual(to: b.templateKwargs)
             && NSDictionary(dictionary: a.extra).isEqual(to: b.extra)
     }

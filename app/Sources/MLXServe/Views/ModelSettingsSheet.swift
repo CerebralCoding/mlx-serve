@@ -162,7 +162,7 @@ struct ModelSettingsSheet: View {
     private var formHeight: CGFloat {
         var n = isGguf ? 2 : 3
         if hasInt8PrefillRoute { n += 1 }
-        if hasLoopCdRoute { n += 1 }
+        if hasLoopCdRoute { n += 2 }
         if !engineChoices.isEmpty { n += 1 }
         if !isGguf { n += 2 + (specLine == nil ? 0 : 1) }
         if rows.acceptance { n += 2 }
@@ -296,6 +296,14 @@ struct ModelSettingsSheet: View {
                     if override.loopCdSelection == "custom" { Text("Custom (kept)").tag("custom").font(.app(.body)) }
                 }
                 .help("Pushes the final loop pass away from an earlier one. Changes output; Logits and Adaptive run the final layers twice, so decode is slower.")
+                Picker("Share global KV (lossy)", selection: Binding(
+                    get: { override.shareGlobalKv.map { $0 ? 1 : 0 } ?? -1 },
+                    set: { override.shareGlobalKv = $0 < 0 ? nil : $0 == 1 })) {
+                    Text("Default (Off)").font(.app(.body)).tag(-1)
+                    Text("On").font(.app(.body)).tag(1)
+                    Text("Off").font(.app(.body)).tag(0)
+                }
+                .help("Reuses the final loop pass's global KV cache across earlier passes, cutting global KV memory by 3x. Slightly changes numerics.")
                 }
                 if !engineChoices.isEmpty {
                 Picker("Engine", selection: Binding(

@@ -87,6 +87,18 @@ final class ModelSettingsFileTests: XCTestCase {
         XCTAssertNil(back.override(for: "/m/b"))
     }
 
+    func testShareGlobalKvRoundTripsAsABoolean() throws {
+        let path = tempPath()
+        var file = ModelSettingsFile()
+        file.set(ModelOverride(shareGlobalKv: true), for: "/m/a")
+        try file.save(path: path)
+        let text = try String(contentsOfFile: path, encoding: .utf8)
+        XCTAssertTrue(text.contains("\"share_global_kv\" : true"), text)
+        XCTAssertEqual(ModelSettingsFile.load(path: path).override(for: "/m/a")?.shareGlobalKv, true)
+        XCTAssertNil(ModelOverride(json: ["share_global_kv": "yes"]).shareGlobalKv)
+        XCTAssertTrue(ModelOverride(shareGlobalKv: true).changesLoad(from: ModelOverride()))
+    }
+
     func testAneRoundTripsAsABoolean() throws {
         let path = tempPath()
         var file = ModelSettingsFile()
