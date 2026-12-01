@@ -14,6 +14,7 @@ const kvAttnFusedEligible = kv_quant_attn.kvAttnFusedEligible;
 const kvAttnVerifyEligible = kv_quant_attn.kvAttnVerifyEligible;
 const qkvAttnDecodeKernel = kv_quant_attn.qkvAttnDecodeKernel;
 const qkvAttnDecodeBiased = kv_quant_attn.qkvAttnDecodeBiased;
+const qkvAttnDecodeBiasedTail = kv_quant_attn.qkvAttnDecodeBiasedTail;
 const qkvAttnMppKernel = kv_quant_attn.qkvAttnMppKernel;
 const qkvAttnVerifyKernel = kv_quant_attn.qkvAttnVerifyKernel;
 const qkvMppWins = kv_quant_attn.qkvMppWins;
@@ -783,4 +784,155 @@ test "kvAttnFusedEligible: fused reads are decode-width (t_q == 1) only" {
     try testing.expect(!kvAttnVerifyEligible(&view_with, QKV_VERIFY_MAX_TQ + 1)); // prefill chunks stay dense
     try testing.expect(!kvAttnVerifyEligible(&view_short, 4)); // below the kv floor
     try testing.expect(!kvAttnVerifyEligible(&view_without, 4));
+}
+
+fn qkvDecTailParity(h_q: c_int, h_kv: c_int, d: c_int, bits: u8, gs: u32, t_prefill: usize) !void {
+    const s = mlx.gpuStream();
+    var cache = try KVCache.initWithConfig(testing.allocator, 1, .{ .scheme = .affine, .bits = bits, .group_size = gs });
+    defer cache.deinit();
+
+    const mkArr = struct {
+        fn f(str: mlx.mlx_stream, hh: c_int, tt: usize, dd: c_int, seed: f32) !mlx.mlx_array {
+            const total: usize = @intCast(@as(usize, @intCast(hh)) * tt * @as(usize, @intCast(dd)));
+            const buf = try testing.allocator.alloc(f32, total);
+            defer testing.allocator.free(buf);
+            for (buf, 0..) |*x, i| x.* = @sin(@as(f32, @floatFromInt(i)) * 0.37 + seed) * 0.8;
+            const shape = [_]c_int{ 1, hh, @intCast(tt), dd };
+            const f32_arr = mlx.mlx_array_new_data(buf.ptr, &shape, 4, .float32);
+            defer _ = mlx.mlx_array_free(f32_arr);
+            var bf = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_astype(&bf, f32_arr, .bfloat16, str));
+            return bf;
+        }
+    }.f;
+
+    // Two updates leave capacity slack so cached packed views are strided.
+    {
+        const k0 = try mkArr(s, h_kv, t_prefill, d, 0.1);
+        defer _ = mlx.mlx_array_free(k0);
+        const v0 = try mkArr(s, h_kv, t_prefill, d, 1.7);
+        defer _ = mlx.mlx_array_free(v0);
+        var dv0 = try cache.update(0, k0, v0, s, 0);
+        dv0.deinit();
+    }
+    const k1 = try mkArr(s, h_kv, 1, d, 2.9);
+    defer _ = mlx.mlx_array_free(k1);
+    const v1 = try mkArr(s, h_kv, 1, d, 3.3);
+    defer _ = mlx.mlx_array_free(v1);
+    var dv = try cache.update(0, k1, v1, s, 0);
+    defer dv.deinit();
+    try testing.expect(dv.has_quant_triple);
+
+    const k_self = try mkArr(s, h_kv, 1, d, 4.1);
+    defer _ = mlx.mlx_array_free(k_self);
+    const v_self = try mkArr(s, h_kv, 1, d, 4.7);
+    defer _ = mlx.mlx_array_free(v_self);
+    const q = try mkArr(s, h_q, 1, d, 5.1);
+    defer _ = mlx.mlx_array_free(q);
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
+
+    const t_hist: usize = t_prefill + 1;
+    const heads: usize = @intCast(h_q);
+    const mbuf = try testing.allocator.alloc(f32, heads * (t_hist + 1));
+    defer testing.allocator.free(mbuf);
+    const hbuf = try testing.allocator.alloc(f32, heads * t_hist);
+    defer testing.allocator.free(hbuf);
+    const bself_buf = try testing.allocator.alloc(f32, heads);
+    defer testing.allocator.free(bself_buf);
+    const sbuf = try testing.allocator.alloc(f32, heads);
+    defer testing.allocator.free(sbuf);
+    for (0..heads) |h| {
+        for (0..t_hist) |t| {
+            const val: f32 = if (t < 2 + h % 3) -std.math.inf(f32) else 2.0 * @sin(@as(f32, @floatFromInt(t + 7 * h)));
+            mbuf[h * (t_hist + 1) + t] = val;
+            hbuf[h * t_hist + t] = val;
+        }
+        const bs: f32 = 1.5 * @cos(@as(f32, @floatFromInt(h)) * 0.7 + 0.2);
+        mbuf[h * (t_hist + 1) + t_hist] = bs;
+        bself_buf[h] = bs;
+        sbuf[h] = 4.0 + 3.0 * @sin(@as(f32, @floatFromInt(h)) + 0.3);
+    }
+    const mkBf = struct {
+        fn f(str: mlx.mlx_stream, data: []const f32, sh: []const c_int) !mlx.mlx_array {
+            const f32_a = mlx.mlx_array_new_data(data.ptr, sh.ptr, @intCast(sh.len), .float32);
+            defer _ = mlx.mlx_array_free(f32_a);
+            var out = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_astype(&out, f32_a, .bfloat16, str));
+            return out;
+        }
+    }.f;
+    const mask_full = try mkBf(s, mbuf, &.{ 1, h_q, 1, @intCast(t_hist + 1) });
+    defer _ = mlx.mlx_array_free(mask_full);
+    const mask_hist = try mkBf(s, hbuf, &.{ 1, h_q, 1, @intCast(t_hist) });
+    defer _ = mlx.mlx_array_free(mask_hist);
+    const bias_self = try mkBf(s, bself_buf, &.{h_q});
+    defer _ = mlx.mlx_array_free(bias_self);
+    const sinks = try mkBf(s, sbuf, &.{h_q});
+    defer _ = mlx.mlx_array_free(sinks);
+
+    const k_pair = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ dv.k, k_self }, 2);
+    defer _ = mlx.mlx_vector_array_free(k_pair);
+    const v_pair = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ dv.v, v_self }, 2);
+    defer _ = mlx.mlx_vector_array_free(v_pair);
+    var k_cat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k_cat);
+    var v_cat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(v_cat);
+    try mlx.check(mlx.mlx_concatenate_axis(&k_cat, k_pair, 2, s));
+    try mlx.check(mlx.mlx_concatenate_axis(&v_cat, v_pair, 2, s));
+
+    var ref = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ref);
+    try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&ref, q, k_cat, v_cat, scale, "array", mask_full, sinks, false, s));
+
+    const cand = (try qkvAttnDecodeBiasedTail(s, q, &dv, scale, mask_hist, sinks, .{ .k = k_self, .v = v_self, .bias = bias_self })) orelse return error.KernelDeclined;
+    defer _ = mlx.mlx_array_free(cand);
+
+    const readFlat = struct {
+        fn f(str: mlx.mlx_stream, arr: mlx.mlx_array) ![]f32 {
+            var f32v = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(f32v);
+            try mlx.check(mlx.mlx_astype(&f32v, arr, .float32, str));
+            const n: c_int = @intCast(mlx.mlx_array_size(f32v));
+            var flat = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(flat);
+            const sh = [_]c_int{n};
+            try mlx.check(mlx.mlx_reshape(&flat, f32v, &sh, 1, str));
+            const ev = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(ev);
+            _ = mlx.mlx_vector_array_append_value(ev, flat);
+            try mlx.check(mlx.mlx_eval(ev));
+            const ptr = mlx.mlx_array_data_float32(flat) orelse return error.NullData;
+            const out = try testing.allocator.alloc(f32, @intCast(n));
+            @memcpy(out, ptr[0..@intCast(n)]);
+            return out;
+        }
+    }.f;
+    const ref_flat = try readFlat(s, ref);
+    defer testing.allocator.free(ref_flat);
+    const cand_flat = try readFlat(s, cand);
+    defer testing.allocator.free(cand_flat);
+    var max_err: f32 = 0;
+    for (ref_flat, cand_flat) |r, c| {
+        try testing.expect(!std.math.isNan(c));
+        max_err = @max(max_err, @abs(r - c));
+    }
+    try testing.expect(max_err < 0.05);
+}
+
+test "qkv decode kernel parity: biased self tail across bits, group sizes, head dims, and both kernels" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const was = kv_quant_attn.qkv_dec_mma_override;
+    defer kv_quant_attn.qkv_dec_mma_override = was;
+    for ([_]bool{ false, true }) |mma| {
+        kv_quant_attn.qkv_dec_mma_override = mma;
+        for ([_]u8{ 4, 8 }) |bits| {
+            for ([_]u32{ 32, 64, 128 }) |gs| {
+                try qkvDecTailParity(24, 8, 128, bits, gs, 37);
+                try qkvDecTailParity(6, 1, 256, bits, gs, 37);
+            }
+            try qkvDecTailParity(24, 8, 128, bits, 64, 2600);
+            try qkvDecTailParity(8, 2, 64, bits, 64, 700);
+        }
+    }
 }

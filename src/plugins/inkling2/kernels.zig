@@ -985,7 +985,7 @@ pub fn splitJoin(g: *Graph, parts: [2]Array, gate_sigmoid: Array, s: c_int, dt: 
     return splitJoinOpt(g, parts, gate_sigmoid, s, dt, true);
 }
 
-fn splitJoinOpt(g: *Graph, parts: [2]Array, gate_sigmoid: Array, s: c_int, dt: Dtype, use_gate: bool) !Array {
+pub fn splitJoinOpt(g: *Graph, parts: [2]Array, gate_sigmoid: Array, s: c_int, dt: Dtype, use_gate: bool) !Array {
     const rows = ops.shape(parts[0])[1];
     const hd = ops.shape(parts[0])[2];
     const o = try launchGrid(g, &relcomb_kernel, &.{ parts[0], parts[1], gate_sigmoid }, 1, .{.{ .shape = &.{ 1, s, @divExact(rows, s) * hd }, .dtype = dt }}, .{ 32, rows, 1 }, .{ 32, 1, 1 }, &.{
@@ -1658,7 +1658,7 @@ pub fn slotParts(g: *Graph, q: Array, ks: []const Array, vs: []const Array, bias
     return slotPartsOwn(g, null, q, ks, vs, null, bias, sinks, window, false);
 }
 
-fn slotPartsOwn(g: *Graph, consts: ?*const layers.Consts, q: Array, ks: []const Array, vs: []const Array, own: ?[2]Array, bias: Array, sinks: Array, window: c_int, key_bias: bool) ![2]Array {
+pub fn slotPartsOwn(g: *Graph, consts: ?*const layers.Consts, q: Array, ks: []const Array, vs: []const Array, own: ?[2]Array, bias: Array, sinks: Array, window: c_int, key_bias: bool) ![2]Array {
     const ng: c_int = @intCast(ks.len);
     const heads = ops.shape(q)[2];
     const hd = ops.shape(q)[3];

@@ -1614,6 +1614,7 @@ const RelNax = struct {
     arena: std.heap.ArenaAllocator,
     dt: mlx.mlx_dtype,
     window: usize,
+    two_source: bool = false,
     shape: Shape = undefined,
     /// `[HQ, L, SD]`, `[HKV, S, SD]` twice, `[L, HQ, NAX_DREL]`, `[R, NAX_DREL]`, `[L, HQ]`.
     q: []f64 = &.{},
@@ -1632,6 +1633,10 @@ const RelNax = struct {
         return .{ .rig = metal.Rig.init(a), .arena = .init(a), .dt = dt, .window = window };
     }
 
+    fn initTwoSource(a: std.mem.Allocator, dt: mlx.mlx_dtype, window: usize) Self {
+        return .{ .rig = metal.Rig.init(a), .arena = .init(a), .dt = dt, .window = window, .two_source = true };
+    }
+
     pub fn deinit(self: *Self) void {
         self.rig.deinit();
         self.arena.deinit();
@@ -1639,6 +1644,7 @@ const RelNax = struct {
 
     pub fn geometry(self: *const Self, shape: Shape) ?metal.Geometry {
         if (shape.rows == 0 or shape.n == 0 or shape.k < shape.rows) return null;
+        if (self.two_source and shape.k <= shape.rows) return null;
         const hq: c_int = @intCast(shape.n * SG);
         var g = metal.Geometry{ .grid = .{ @intCast((shape.rows + 63) / 64 * 128), hq, 1 }, .tg = .{ 128, 1, 1 } };
         g.out(&.{ 1, @intCast(shape.rows), hq, @as(c_int, SD) }, self.dt);
@@ -1677,18 +1683,43 @@ const RelNax = struct {
                 return @intCast(x);
             }
         }.f;
-        const k_in = try self.rig.input(self.dt, &.{ 1, ci(shape.n), ci(shape.k), SD }, self.k);
-        const v_in = try self.rig.input(self.dt, &.{ 1, ci(shape.n), ci(shape.k), SD }, self.v);
+        const cached = if (self.two_source) shape.k - shape.rows else shape.k;
+        var k_in: mlx.mlx_array = undefined;
+        var v_in: mlx.mlx_array = undefined;
+        var kb_in: mlx.mlx_array = undefined;
+        var vb_in: mlx.mlx_array = undefined;
+        if (self.two_source) {
+            const own = shape.rows;
+            const kc_buf = try a.alloc(f64, shape.n * cached * SD);
+            const vc_buf = try a.alloc(f64, shape.n * cached * SD);
+            const ko_buf = try a.alloc(f64, shape.n * own * SD);
+            const vo_buf = try a.alloc(f64, shape.n * own * SD);
+            for (0..shape.n) |h| {
+                @memcpy(kc_buf[h * cached * SD ..][0 .. cached * SD], self.k[h * shape.k * SD ..][0 .. cached * SD]);
+                @memcpy(vc_buf[h * cached * SD ..][0 .. cached * SD], self.v[h * shape.k * SD ..][0 .. cached * SD]);
+                @memcpy(ko_buf[h * own * SD ..][0 .. own * SD], self.k[(h * shape.k + cached) * SD ..][0 .. own * SD]);
+                @memcpy(vo_buf[h * own * SD ..][0 .. own * SD], self.v[(h * shape.k + cached) * SD ..][0 .. own * SD]);
+            }
+            k_in = try self.rig.input(self.dt, &.{ 1, ci(shape.n), ci(cached), SD }, kc_buf);
+            v_in = try self.rig.input(self.dt, &.{ 1, ci(shape.n), ci(cached), SD }, vc_buf);
+            kb_in = try self.rig.input(self.dt, &.{ 1, ci(shape.n), ci(own), SD }, ko_buf);
+            vb_in = try self.rig.input(self.dt, &.{ 1, ci(shape.n), ci(own), SD }, vo_buf);
+        } else {
+            k_in = try self.rig.input(self.dt, &.{ 1, ci(shape.n), ci(shape.k), SD }, self.k);
+            v_in = try self.rig.input(self.dt, &.{ 1, ci(shape.n), ci(shape.k), SD }, self.v);
+            kb_in = k_in;
+            vb_in = v_in;
+        }
         self.args = .{
             try self.rig.input(self.dt, &.{ 1, ci(hq), ci(shape.rows), SD }, self.q),
             k_in,
             v_in,
-            k_in,
-            v_in,
+            kb_in,
+            vb_in,
             try self.rig.input(self.dt, &.{ 1, ci(shape.rows), ci(hq), NAX_DREL }, self.rel),
             try self.rig.input(self.dt, &.{ R, NAX_DREL }, self.rproj),
             try self.rig.input(.float32, &.{ 1, ci(shape.rows), ci(hq) }, self.sinks),
-            try self.rig.input(.int32, &.{3}, &.{ @floatFromInt(shape.rows), @floatFromInt(shape.k), @floatFromInt(shape.k) }),
+            try self.rig.input(.int32, &.{3}, &.{ @floatFromInt(shape.rows), @floatFromInt(shape.k), @floatFromInt(cached) }),
             try self.rig.scalar(@floatCast(self.scale)),
         };
         return true;
@@ -1712,10 +1743,11 @@ const RelNax = struct {
         const a = self.rig.a;
         const l = self.shape.rows;
         const keys_n = self.shape.k;
+        const cached = if (self.two_source) keys_n - l else keys_n;
         const hq = self.shape.n * SG;
         const keys = try a.alloc(attn.Key, keys_n + NAX_BK);
         defer a.free(keys);
-        const ends = try a.alloc(usize, keys_n / NAX_BK + 2);
+        const ends = try a.alloc(usize, keys_n / NAX_BK + 4);
         defer a.free(ends);
         const terms = try a.alloc(f64, SD);
         defer a.free(terms);
@@ -1738,9 +1770,10 @@ const RelNax = struct {
             const q = self.q[(h * l + r) * SD ..][0..SD];
             var n: usize = 0;
             var nb: usize = 0;
+            const c_lim = @min(cached, d_last + 1);
             var t0 = k_begin;
-            while (t0 <= d_last) : (t0 += NAX_BK) {
-                for (t0..@min(t0 + NAX_BK, keys_n)) |j| {
+            while (t0 < c_lim) : (t0 += NAX_BK) {
+                for (t0..@min(t0 + NAX_BK, cached)) |j| {
                     const vrow = self.v[(kv * keys_n + j) * SD ..][0..SD];
                     if (j > at or (self.window > 0 and at - j >= self.window)) {
                         keys[n] = .{ .s = -std.math.inf(f64), .on = false, .v = vrow };
@@ -1768,6 +1801,43 @@ const RelNax = struct {
                 }
                 ends[nb] = n;
                 nb += 1;
+            }
+            if (cached < keys_n and d_last >= cached) {
+                const n_own = keys_n - cached;
+                const own_start: usize = if (self.window > 0 and d0 + 1 > self.window + cached) (d0 + 1 - self.window - cached) / NAX_BK * NAX_BK else 0;
+                const own_last = d_last - cached;
+                var ko = own_start;
+                while (ko <= own_last) : (ko += NAX_BK) {
+                    for (ko..@min(ko + NAX_BK, n_own)) |jo| {
+                        const j = cached + jo;
+                        const vrow = self.v[(kv * keys_n + j) * SD ..][0..SD];
+                        if (j > at or (self.window > 0 and at - j >= self.window)) {
+                            keys[n] = .{ .s = -std.math.inf(f64), .on = false, .v = vrow };
+                            n += 1;
+                            continue;
+                        }
+                        const k = self.k[(kv * keys_n + j) * SD ..][0..SD];
+                        const d = attn.dot(q, k, qs, SD, 1, null, terms);
+                        var b: f64 = 0;
+                        var bmag: f64 = 0;
+                        if (at - j < R) {
+                            const rs = self.rel[(r * hq + h) * NAX_DREL ..][0..NAX_DREL];
+                            const rp = self.rproj[(at - j) * NAX_DREL ..][0..NAX_DREL];
+                            for (rs, rp) |rx, ry| {
+                                const t = rx * ry;
+                                b += t;
+                                bmag += @abs(t);
+                            }
+                            b *= LOG2E;
+                            bmag *= LOG2E;
+                        }
+                        const sv = d.v + b;
+                        keys[n] = .{ .s = sv, .e = d.e + host.U * (@as(f64, NAX_DREL + 2) * bmag + @abs(sv)), .v = vrow };
+                        n += 1;
+                    }
+                    ends[nb] = n;
+                    nb += 1;
+                }
             }
             const row = attn.online(soft, .{ .m = @as(f32, @floatCast(self.sinks[r * hq + h] * LOG2E)), .l = 1 }, keys[0..n], ends[0..nb], o, eo);
             attn.normalize(row, o, eo);
@@ -1799,7 +1869,10 @@ const RelNax = struct {
         var g = ops.Graph.init(self.rig.a, self.rig.stream());
         defer g.deinit();
         const x = self.args;
-        const out = [_]mlx.mlx_array{try kernels.naxRead(&g, x[0], x[1], x[2], x[5], x[6], x[7], @intCast(self.window))};
+        const out = [_]mlx.mlx_array{if (self.two_source)
+            try kernels.naxReadOwn(&g, x[0], x[1], x[2], .{ x[3], x[4] }, x[5], x[6], x[7], @intCast(self.window))
+        else
+            try kernels.naxRead(&g, x[0], x[1], x[2], x[5], x[6], x[7], @intCast(self.window))};
         return self.rig.bytesOf(&out);
     }
 };
@@ -2215,13 +2288,17 @@ const RelSlots = struct {
     rig: metal.Rig,
     launch: *const metal.Launch = &slots_launch,
     arena: std.heap.ArenaAllocator,
+    own: bool = false,
+    key_bias: bool = false,
     shape: Shape = undefined,
-    /// `[NS, HQ, SD]`, `[NS, HQ, R]`, `[NS, HQ]`; slot i's K and V `[HKV, keys_i, SD]`.
+    /// `[NS, HQ, SD]`, `[NS, HQ, R]` (or `[1, HQ, keys_0 + 1]` when `key_bias`), `[NS, HQ]`; slot i's K and V `[HKV, keys_i, SD]`.
     q: []f64 = &.{},
     rel: []f64 = &.{},
     sinks: []f64 = &.{},
     k: [8][]f64 = undefined,
     v: [8][]f64 = undefined,
+    own_k: []f64 = &.{},
+    own_v: []f64 = &.{},
     scale: f64 = @as(f32, 1.0 / @sqrt(@as(f32, SD))),
     owned: [16]mlx.mlx_array = @splat(.{ .ctx = null }),
     args: [21]mlx.mlx_array = undefined,
@@ -2231,6 +2308,10 @@ const RelSlots = struct {
 
     fn init(a: std.mem.Allocator) Self {
         return .{ .rig = metal.Rig.init(a), .arena = .init(a) };
+    }
+
+    fn initWith(a: std.mem.Allocator, own: bool, key_bias: bool) Self {
+        return .{ .rig = metal.Rig.init(a), .arena = .init(a), .own = own, .key_bias = key_bias };
     }
 
     fn freeOwned(self: *Self) void {
@@ -2246,24 +2327,28 @@ const RelSlots = struct {
         self.arena.deinit();
     }
 
-    fn keys(shape: Shape, slot: usize) usize {
-        return shape.n + 37 * slot;
+    fn keys(self: *const Self, shape: Shape, slot: usize) usize {
+        return if (self.key_bias) shape.n else shape.n + 37 * slot;
     }
 
-    fn first(shape: Shape, slot: usize) usize {
-        const n = keys(shape, slot);
-        return if (shape.k > 0 and n > shape.k) n - shape.k else 0;
+    fn first(self: *const Self, shape: Shape, slot: usize) usize {
+        const n = self.keys(shape, slot);
+        if (shape.k == 0) return 0;
+        const win = if (self.own) shape.k - 1 else shape.k;
+        return if (n > win) n - win else 0;
     }
 
-    fn splits(shape: Shape) usize {
+    fn splits(self: *const Self, shape: Shape) usize {
         var most: usize = 1;
-        for (0..shape.rows) |i| most = @max(most, (keys(shape, i) - first(shape, i) + SLOT_KB - 1) / SLOT_KB);
+        for (0..shape.rows) |i| most = @max(most, (self.keys(shape, i) - self.first(shape, i) + SLOT_KB - 1) / SLOT_KB);
         return most;
     }
 
-    pub fn geometry(_: *const Self, shape: Shape) ?metal.Geometry {
-        if (shape.rows == 0 or shape.rows > 8 or shape.n == 0) return null;
-        const ns = cint(splits(shape));
+    pub fn geometry(self: *const Self, shape: Shape) ?metal.Geometry {
+        const max_ns: usize = if (self.own) 7 else 8;
+        if (shape.rows == 0 or shape.rows > max_ns or shape.n == 0) return null;
+        if (self.own and shape.k == 1) return null;
+        const ns = cint(self.splits(shape));
         const lh = cint(shape.rows * HQS);
         var g = metal.Geometry{ .grid = .{ ns * 32 * SLOT_NSG, SHKV, cint(shape.rows) }, .tg = .{ 32 * SLOT_NSG, 1, 1 } };
         g.out(&.{ ns, lh, SD }, .float32);
@@ -2272,13 +2357,13 @@ const RelSlots = struct {
         g.int("D", @as(c_int, SD));
         g.int("HQ", @as(c_int, HQS));
         g.int("HKV", @as(c_int, SHKV));
-        g.int("R", @as(c_int, R));
+        g.int("R", if (self.key_bias) @as(c_int, 0) else @as(c_int, R));
         g.int("NS", cint(shape.rows));
         g.int("NSG", @as(c_int, SLOT_NSG));
         g.int("KB", @as(c_int, SLOT_KB));
         g.int("WINDOW", cint(shape.k));
-        g.int("OWN", @as(c_int, 0));
-        g.int("KEY_BIAS", @as(c_int, 0));
+        g.int("OWN", @as(c_int, @intFromBool(self.own)));
+        g.int("KEY_BIAS", @as(c_int, @intFromBool(self.key_bias)));
         return g;
     }
 
@@ -2291,23 +2376,28 @@ const RelSlots = struct {
         var prng = std.Random.DefaultPrng.init(seed);
         const rng = prng.random();
         const ns = shape.rows;
+        const rel_w: usize = if (self.key_bias) self.keys(shape, 0) + 1 else R;
         self.q = try host.uniform(a, rng, ns * HQS * SD, -0.5, 0.5, .bfloat16);
-        self.rel = try host.uniform(a, rng, ns * HQS * R, -2, 2, .bfloat16);
+        self.rel = try host.uniform(a, rng, ns * HQS * rel_w, -2, 2, .bfloat16);
         self.sinks = try host.uniform(a, rng, ns * HQS, -3, 3, .float32);
         for (0..ns) |i| {
-            self.k[i] = try host.uniform(a, rng, SHKV * keys(shape, i) * SD, -2, 2, .bfloat16);
-            self.v[i] = try host.uniform(a, rng, SHKV * keys(shape, i) * SD, -2, 2, .bfloat16);
+            self.k[i] = try host.uniform(a, rng, SHKV * self.keys(shape, i) * SD, -2, 2, .bfloat16);
+            self.v[i] = try host.uniform(a, rng, SHKV * self.keys(shape, i) * SD, -2, 2, .bfloat16);
+        }
+        if (self.own) {
+            self.own_k = try host.uniform(a, rng, SHKV * ns * SD, -2, 2, .bfloat16);
+            self.own_v = try host.uniform(a, rng, SHKV * ns * SD, -2, 2, .bfloat16);
         }
         if (fill == .nonfinite) {
             host.plant(self.q, ns * HQS, SD);
-            host.plant(self.v[0], SHKV * keys(shape, 0), SD);
+            host.plant(self.v[0], SHKV * self.keys(shape, 0), SD);
         }
         self.rig.reset();
         // Each slot's K and V a view of the first keys of a longer buffer, as a cache holds them.
         var pad = std.Random.DefaultPrng.init(91);
         var views: [16]mlx.mlx_array = undefined;
         for (0..ns) |i| for ([_][]const f64{ self.k[i], self.v[i] }, 0..) |src, kvi| {
-            const n = keys(shape, i);
+            const n = self.keys(shape, i);
             const cap = n + 24;
             const buf = try host.uniform(a, pad.random(), SHKV * cap * SD, -1, 1, .bfloat16);
             for (0..SHKV) |h| @memcpy(buf[h * cap * SD ..][0 .. n * SD], src[h * n * SD ..][0 .. n * SD]);
@@ -2318,14 +2408,19 @@ const RelSlots = struct {
             views[at] = self.owned[at];
         };
         var lens: [8]f64 = undefined;
-        for (0..ns) |i| lens[i] = @floatFromInt(keys(shape, i));
+        for (0..ns) |i| lens[i] = @floatFromInt(self.keys(shape, i));
         self.args[0] = try self.rig.input(.bfloat16, &.{ 1, cint(ns), HQS, SD }, self.q);
-        for (0..8) |j| {
+        const per_launch: usize = if (self.own) 7 else 8;
+        for (0..per_launch) |j| {
             const i = if (j < ns) j else 0;
             self.args[1 + j] = views[2 * i];
             self.args[9 + j] = views[2 * i + 1];
         }
-        self.args[17] = try self.rig.input(.bfloat16, &.{ 1, cint(ns), HQS, R }, self.rel);
+        if (self.own) {
+            self.args[8] = try self.rig.input(.bfloat16, &.{ 1, SHKV, cint(ns), SD }, self.own_k);
+            self.args[16] = try self.rig.input(.bfloat16, &.{ 1, SHKV, cint(ns), SD }, self.own_v);
+        }
+        self.args[17] = try self.rig.input(.bfloat16, &.{ 1, cint(ns), HQS, cint(rel_w) }, self.rel);
         self.args[18] = try self.rig.input(.float32, &.{ 1, cint(ns), HQS }, self.sinks);
         self.args[19] = try self.rig.input(.int32, &.{cint(ns)}, lens[0..ns]);
         self.args[20] = try self.rig.scalar(@floatCast(self.scale));
@@ -2337,18 +2432,18 @@ const RelSlots = struct {
     }
 
     pub fn count(self: *const Self) usize {
-        return splits(self.shape) * self.shape.rows * HQS * (SD + 2);
+        return self.splits(self.shape) * self.shape.rows * HQS * (SD + 2);
     }
 
     fn emit(self: *const Self, want: []f64, mag: ?[]f64, sim: attn.Sim) !void {
         const a = self.rig.a;
         const ns = self.shape.rows;
-        const nsp = splits(self.shape);
+        const nsp = self.splits(self.shape);
         const parts = nsp * ns * HQS;
         const qs: f64 = @as(f32, @floatCast(self.scale * LOG2E));
-        const keys_buf = try a.alloc(attn.Key, SLOT_KB);
+        const keys_buf = try a.alloc(attn.Key, SLOT_KB + 1);
         defer a.free(keys_buf);
-        const ends = try a.alloc(usize, SLOT_KB);
+        const ends = try a.alloc(usize, SLOT_KB + 1);
         defer a.free(ends);
         const terms = try a.alloc(f64, SD);
         defer a.free(terms);
@@ -2358,19 +2453,37 @@ const RelSlots = struct {
         var rows: [SLOT_NSG]attn.Row = undefined;
         for (0..nsp) |sp| for (0..ns) |slot| for (0..HQS) |h| {
             const kv = h / SG;
-            const n = keys(self.shape, slot);
-            const kbeg = first(self.shape, slot) + sp * SLOT_KB;
+            const n = self.keys(self.shape, slot);
+            const kbeg = self.first(self.shape, slot) + sp * SLOT_KB;
             const kend = @min(n, kbeg + SLOT_KB);
             // As the kernel: q times the f32 scale, rounded to f32, a lane's share.
             for (&qv, self.q[(slot * HQS + h) * SD ..][0..SD]) |*x, y| x.* = @as(f32, @floatCast(y * qs));
             for (0..SLOT_NSG) |t| {
                 var m: usize = 0;
+                if (self.own and sp == 0 and t == 0) {
+                    const korow = self.own_k[(kv * ns + slot) * SD ..][0..SD];
+                    const vorow = self.own_v[(kv * ns + slot) * SD ..][0..SD];
+                    const d = attn.dot(&qv, korow, 1, SD, 0, sim, terms);
+                    const b: f64 = if (self.key_bias)
+                        @as(f32, @floatCast(self.rel[(slot * HQS + h) * (n + 1) + n] * LOG2E))
+                    else
+                        @as(f32, @floatCast(self.rel[(slot * HQS + h) * R] * LOG2E));
+                    const sv = d.v + b;
+                    keys_buf[m] = .{ .s = sv, .e = d.e + host.U * (@abs(b) + @abs(sv)), .v = vorow };
+                    ends[m] = m + 1;
+                    m += 1;
+                }
                 var j = kbeg + t;
                 while (j < kend) : (j += SLOT_NSG) {
                     const krow = self.k[slot][(kv * n + j) * SD ..][0..SD];
                     const d = attn.dot(&qv, krow, 1, SD, 0, sim, terms);
-                    const dist = n - 1 - j;
-                    const b: f64 = if (dist < R) @as(f32, @floatCast(self.rel[(slot * HQS + h) * R + dist] * LOG2E)) else 0;
+                    const dist = (if (self.own) n else n - 1) - j;
+                    const b: f64 = if (self.key_bias)
+                        @as(f32, @floatCast(self.rel[(slot * HQS + h) * (n + 1) + j] * LOG2E))
+                    else if (dist < R)
+                        @as(f32, @floatCast(self.rel[(slot * HQS + h) * R + dist] * LOG2E))
+                    else
+                        0;
                     const sv = d.v + b;
                     keys_buf[m] = .{ .s = sv, .e = d.e + host.U * (@abs(b) + @abs(sv)), .v = self.v[slot][(kv * n + j) * SD ..][0..SD] };
                     ends[m] = m + 1;
@@ -2424,7 +2537,7 @@ const RelSlots = struct {
         defer g.deinit();
         const x = self.args;
         const ns = self.shape.rows;
-        const parts = try kernels.slotParts(&g, x[0], x[1 .. 1 + ns], x[9 .. 9 + ns], x[17], x[18], @intCast(self.shape.k));
+        const parts = try kernels.slotPartsOwn(&g, null, x[0], x[1 .. 1 + ns], x[9 .. 9 + ns], if (self.own) .{ x[8], x[16] } else null, x[17], x[18], @intCast(self.shape.k), self.key_bias);
         return self.rig.bytesOf(&parts);
     }
 };
@@ -2436,6 +2549,7 @@ const RelComb = struct {
     rig: metal.Rig,
     launch: *const metal.Launch = &comb_launch,
     arena: std.heap.ArenaAllocator,
+    gated: bool = true,
     shape: Shape = undefined,
     /// `[NS, LH, D]`, `[NS, LH]` twice, `[LH, D]`.
     o: []f64 = &.{},
@@ -2450,6 +2564,10 @@ const RelComb = struct {
         return .{ .rig = metal.Rig.init(a), .arena = .init(a) };
     }
 
+    fn initOpt(a: std.mem.Allocator, gated: bool) Self {
+        return .{ .rig = metal.Rig.init(a), .arena = .init(a), .gated = gated };
+    }
+
     pub fn deinit(self: *Self) void {
         self.rig.deinit();
         self.arena.deinit();
@@ -2459,13 +2577,13 @@ const RelComb = struct {
         return shape.rows * HQ;
     }
 
-    pub fn geometry(_: *const Self, shape: Shape) ?metal.Geometry {
+    pub fn geometry(self: *const Self, shape: Shape) ?metal.Geometry {
         if (shape.rows == 0 or shape.n == 0 or shape.k == 0 or shape.k % 4 != 0) return null;
         var g = metal.Geometry{ .grid = .{ 32, @intCast(lh(shape)), 1 }, .tg = .{ 32, 1, 1 } };
         g.out(&.{ 1, @intCast(shape.rows), @intCast(HQ * shape.k) }, .bfloat16);
         g.dtype("T", .bfloat16);
         g.int("D", @as(c_int, @intCast(shape.k)));
-        g.int("GATED", @as(c_int, 1));
+        g.int("GATED", @as(c_int, @intFromBool(self.gated)));
         return g;
     }
 
@@ -2559,7 +2677,7 @@ const RelComb = struct {
                     den = spec.sumIn(x.acc, x.order, t[ns..]);
                 }
                 const read = num / den;
-                const g = self.gate[r * d + i];
+                const g: f64 = if (self.gated) self.gate[r * d + i] else 1.0;
                 want[r * d + i] = read * g;
                 if (mag) |m| {
                     const err = (en + @abs(read) * ed) / den + host.U * @abs(read);
@@ -2581,7 +2699,7 @@ const RelComb = struct {
         var g = ops.Graph.init(self.rig.a, self.rig.stream());
         defer g.deinit();
         const x = self.args;
-        return self.rig.bytesOf(&.{try kernels.splitJoin(&g, .{ x[0], x[1] }, x[2], @intCast(self.shape.rows), .bfloat16)});
+        return self.rig.bytesOf(&.{try kernels.splitJoinOpt(&g, .{ x[0], x[1] }, x[2], @intCast(self.shape.rows), .bfloat16, self.gated)});
     }
 };
 
@@ -4206,6 +4324,19 @@ pub fn register(set: *kc.Set) !void {
             .served = &.{ .{ .rows = 70, .n = 1, .k = 1200 }, .{ .rows = 40, .n = 2, .k = 64 } },
         }, null);
     };
+    // Two-source global prefill on the tensor unit (shared-KV warm/chunked prefill, aligned and unaligned SC).
+    inline for (.{ .{ mlx.mlx_dtype.bfloat16, "bf16" }, .{ mlx.mlx_dtype.float16, "f16" } }) |d| {
+        try set.add(RelNax, .initTwoSource(set.a, d[0], 0), .{
+            .name = "inkling2 relattn_nax " ++ d[1] ++ " (global, two-source)",
+            .accum = .none,
+            .depth = host.depthOne,
+            .out = if (d[0] == .bfloat16) .bf16 else .f16,
+            .nan = .{ .stated = "a planted NaN or infinity reaches every row whose key tiles hold it, a masked key's value at weight 0 included" },
+            .nax = true,
+            .tiles = .{ .{ .size = 64, .min = 1 }, .{}, .{ .size = NAX_BK, .min = 2 } },
+            .served = &.{ .{ .rows = 70, .n = 1, .k = 1200 }, .{ .rows = 41, .n = 2, .k = 78 }, .{ .rows = 40, .n = 2, .k = 104 } },
+        }, null);
+    }
     try set.add(RelComb, .init(set.a), .{
         .name = "inkling2 relcomb bf16",
         .accum = .f32,
@@ -4217,6 +4348,15 @@ pub fn register(set: *kc.Set) !void {
         // 8 and 4 rows over a sliding window's 9 splits, a 4k and a 16k global layer's.
         .served = &.{ .{ .rows = 8, .n = 9, .k = SD }, .{ .rows = 4, .n = 33, .k = SD }, .{ .rows = 8, .n = 129, .k = SD } },
     }, null);
+    try set.add(RelComb, .initOpt(set.a, false), .{
+        .name = "inkling2 relcomb bf16 (raw)",
+        .accum = .f32,
+        .depth = host.depthOne,
+        .ops = 1,
+        .mids = 1,
+        .out = .bf16,
+        .served = &.{ .{ .rows = 1, .n = 9, .k = SD }, .{ .rows = 1, .n = 33, .k = SD } },
+    }, null);
     // 8 slots behind a sliding window and behind a global layer's keys, and a two-slot launch.
     try set.add(RelSlots, .init(set.a), .{
         .name = "inkling2 relslots bf16",
@@ -4224,6 +4364,23 @@ pub fn register(set: *kc.Set) !void {
         .depth = host.depthOne,
         .out = .f32,
         .served = &.{ .{ .rows = 8, .n = 1031, .k = 1024 }, .{ .rows = 8, .n = 4104, .k = 0 }, .{ .rows = 2, .n = 300, .k = 0 } },
+        .sums = split_sums,
+    }, null);
+    // Up to 7 shared-KV slots (own K/V in k7/v7) and solo key-ordered bias decode.
+    try set.add(RelSlots, .initWith(set.a, true, false), .{
+        .name = "inkling2 relslots bf16 (own)",
+        .accum = .f32,
+        .depth = host.depthOne,
+        .out = .f32,
+        .served = &.{ .{ .rows = 7, .n = 1031, .k = 0 }, .{ .rows = 2, .n = 300, .k = 0 } },
+        .sums = split_sums,
+    }, null);
+    try set.add(RelSlots, .initWith(set.a, true, true), .{
+        .name = "inkling2 relslots bf16 (own, key_bias)",
+        .accum = .f32,
+        .depth = host.depthOne,
+        .out = .f32,
+        .served = &.{ .{ .rows = 1, .n = 300, .k = 0 }, .{ .rows = 1, .n = 1500, .k = 0 } },
         .sums = split_sums,
     }, null);
     const markov_sums: spec.Sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "the outputs round to bf16 or pass an exp: the stress inputs check the fp32 sums within the float64 bound" };
@@ -4442,7 +4599,7 @@ test "kernel contract inkling2: each declared launch is the shipped wrapper's, b
             try std.testing.expectEqualSlices(u8, try p.wrapper(), ours);
         }
     };
-    inline for (.{ RelSplit, RelSplit, RelSplit, RelSplit, DflashAttn, RelNax, RelNax, RelNax, RelNax, RelComb, RelSlots, MarkovRnn, MarkovFold, MarkovPick, MarkovFoldBatch(2), MarkovFoldBatch(4), MarkovFoldBatch(9), MarkovPickBatch(4), MarkovPickSample(4), Gate, Router, Norm(.bfloat16, false), Norm(.bfloat16, true), Norm(.float32, false), Norm(.float32, true) }) |T| {
+    inline for (.{ RelSplit, RelSplit, RelSplit, RelSplit, DflashAttn, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelComb, RelComb, RelSlots, RelSlots, RelSlots, MarkovRnn, MarkovFold, MarkovPick, MarkovFoldBatch(2), MarkovFoldBatch(4), MarkovFoldBatch(9), MarkovPickBatch(4), MarkovPickSample(4), Gate, Router, Norm(.bfloat16, false), Norm(.bfloat16, true), Norm(.float32, false), Norm(.float32, true) }) |T| {
         const k = set.kernels.items[at];
         at += 1;
         // Off NAX the tensor-unit read is not dispatched.
