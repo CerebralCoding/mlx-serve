@@ -2052,6 +2052,15 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
             @tagName(c.loopcd.mode), c.loopcd.omega, c.loopcd.ref_pass, c.passes, c.visits(), c.cacheEntries(),
         });
     }
+    if (c.share_global_kv) {
+        var total_global: u32 = 0;
+        var owned_global: u32 = 0;
+        for (0..c.visits()) |v| if (c.global[c.visit(@intCast(v)).layer]) {
+            total_global += 1;
+            if (c.kvSource(@intCast(v)) == v) owned_global += 1;
+        };
+        log.info("[inkling2] share_global_kv: enabled ({d} of {d} global visits allocate KV; earlier core passes share final pass)\n", .{ owned_global, total_global });
+    }
 
     return m;
 }

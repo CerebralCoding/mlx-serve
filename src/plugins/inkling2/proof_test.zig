@@ -4627,8 +4627,9 @@ test "inkling2 share_global_kv: zero-copy kernels match reference across prefill
     cfg.log_n_floor = 64;
     cfg.log_alpha = 0.1;
 
-    // 2a. Two-source prompt prefill (`relattn_nax.metal` on NAX + `relattn.metal` on all GPUs), aligned & unaligned SC.
-    for ([_][2]c_int{ .{ 64, 40 }, .{ 37, 41 } }) |pair| {
+    // 2a. Two-source prompt prefill (`relattn_nax.metal` on NAX at rows > 32 + portable `relattn.metal` at rows <= 32,
+    // covering aligned SC, unaligned SC, and SC > R for `relattn.metal`'s plain unmasked loop).
+    for ([_][2]c_int{ .{ 64, 40 }, .{ 37, 41 }, .{ 37, 24 }, .{ 1130, 24 } }) |pair| {
         var g = ops.Graph.init(a, s);
         defer g.deinit();
         const sc = pair[0];
@@ -4649,7 +4650,7 @@ test "inkling2 share_global_kv: zero-copy kernels match reference across prefill
 
         const k_cat = try g.concat(&.{ k_hist, k_own }, 2);
         const v_cat = try g.concat(&.{ v_hist, v_own }, 2);
-        const ref_raw = try kernels.relativeWith(&g, &L, &cfg, q, rel_st, sinks, k_cat, v_cat, sc, true, null);
+        const ref_raw = try kernels.relativeWith(&g, &L, &cfg, q, rel_st, sinks, k_cat, v_cat, sc, rows > kernels.small_rows, null);
         const ref_gated = try kernels.gated(&g, ref_raw, gate, rows);
         const got_auto = try kernels.relativeWithOwn(&g, &L, &cfg, q, rel_st, sinks, k_hist, v_hist, .{ k_own, v_own }, sc, true, gate);
         try expectClose(got_auto, ref_gated, 2e-2, "relattn two-source");
