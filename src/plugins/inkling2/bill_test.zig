@@ -49,6 +49,8 @@ test "inkling2 bill: the KV billed per token is the KV the forward holds, in eve
         "{\"loopcd\":\"hidden\"}",
         "{\"loopcd\":\"logits\"}",
         "{\"loopcd\":{\"mode\":\"adaptive\",\"ref_pass\":2}}",
+        "{\"share_global_kv\":true}",
+        "{\"share_global_kv\":true,\"loopcd\":\"logits\"}",
     }) |settings| {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
@@ -69,11 +71,18 @@ test "inkling2 bill: the KV billed per token is the KV the forward holds, in eve
         var binding: engine_plugin.Binding = .{ .table = &plugin.table, .parsed = pack.parsed };
         binding.readBillTerms();
         const cfg = engine_plugin.adapted(&binding);
+        var lay: [plugin.config.max_visits]abi.LayerCache = undefined;
+        const lay_n = plugin.config.layout(&pack.parsed, null, &lay, plugin.config.max_visits);
+        try testing.expectEqual(n, lay_n);
         var full: u64 = 0;
         var sliding: u64 = 0;
-        for (cache.layers, Seen.ring[0..n]) |l, ring| {
-            try testing.expectEqual(@as(u64, prompt.len), l.rows);
+        for (cache.layers, Seen.ring[0..n], lay[0..n]) |l, ring, lc| {
             try testing.expect(l.conv.ctx != null);
+            if (lc.kv_source >= 0) {
+                try testing.expectEqual(@as(u64, 0), l.rows);
+                continue;
+            }
+            try testing.expectEqual(@as(u64, prompt.len), l.rows);
             if (ring) sliding += rowElems(l) else full += rowElems(l);
         }
         try testing.expectEqual(full * 2, cfg.kvBytesPerToken());
@@ -89,7 +98,7 @@ test "inkling2 bill: the release config's KV bill is its layout's in every loopc
     const json = @embedFile("../../engines/mlx/plugin/fixtures/mlx_lm/mlx-community_Inkling-2-Mini-4bit.json");
     const mem: sdk.fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = json }} };
     const dir = mem.packDir();
-    for ([_][]const u8{ "", "{\"loopcd\":\"hidden\"}", "{\"loopcd\":\"logits\"}", "{\"loopcd\":{\"mode\":\"adaptive\",\"ref_pass\":2}}" }) |settings| {
+    for ([_][]const u8{ "", "{\"loopcd\":\"hidden\"}", "{\"loopcd\":\"logits\"}", "{\"loopcd\":{\"mode\":\"adaptive\",\"ref_pass\":2}}", "{\"share_global_kv\":true}", "{\"share_global_kv\":true,\"loopcd\":\"logits\"}" }) |settings| {
         var binding: engine_plugin.Binding = .{ .table = &plugin.table };
         try testing.expect(config.parse(&dir, .of(json), .of(settings), null, true, &binding.parsed).isOk());
         defer config.freeParsed(&binding.parsed);
@@ -101,6 +110,7 @@ test "inkling2 bill: the release config's KV bill is its layout's in every loopc
         var full: u64 = 0;
         var sliding: u64 = 0;
         for (lay[0..n]) |l| {
+            if (l.kv_source >= 0) continue;
             const row: u64 = @as(u64, l.kv_heads) * (l.k_dim + l.v_dim) * 2;
             if (l.kind == .full) full += row else sliding += row;
         }

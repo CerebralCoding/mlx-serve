@@ -161,6 +161,7 @@ fn parseSettingsOf(a: std.mem.Allocator, o: model_settings.Override) ![]const u8
         .rows => |n| try w.writer.print(",\"stream_experts\":{d}", .{n}),
     };
     if (o.loopcd) |l| try w.writer.print(",\"loopcd\":{s}", .{l});
+    if (o.share_global_kv) |sg| try w.writer.print(",\"share_global_kv\":{s}", .{if (sg) "true" else "false"});
     const body = w.written();
     if (body.len == 0) return a.dupe(u8, "");
     return std.fmt.allocPrint(a, "{{{s}}}", .{body[1..]});
@@ -328,7 +329,11 @@ pub fn applyLayout(c: *ModelConfig, table: *const abi.ModelTable, p: *const abi.
     for (buf[0..n], 0..) |l, i| {
         if (l.kind == .sliding and (window == 0 or l.window < window)) window = l.window;
         c.layer_is_global[i] = l.kind == .full;
-        if (l.kv_source >= 0) c.num_kv_shared_layers += 1;
+        if (l.kv_source >= 0) {
+            c.num_kv_shared_layers += 1;
+            c.has_explicit_kv_shared = true;
+            c.layer_kv_shared[i] = true;
+        }
     }
     if (window == 0) return;
     c.has_sliding_window = true;
@@ -359,7 +364,8 @@ test "plugin parse settings: the pack's stream_experts and loopcd, as the plugin
         .{ .o = .{ .stream_experts = .on }, .want = "{\"stream_experts\":true}" },
         .{ .o = .{ .stream_experts = .{ .rows = 32 } }, .want = "{\"stream_experts\":32}" },
         .{ .o = .{ .loopcd = "\"hidden\"" }, .want = "{\"loopcd\":\"hidden\"}" },
-        .{ .o = .{ .stream_experts = .on, .loopcd = "{\"mode\":\"logits\"}" }, .want = "{\"stream_experts\":true,\"loopcd\":{\"mode\":\"logits\"}}" },
+        .{ .o = .{ .share_global_kv = true }, .want = "{\"share_global_kv\":true}" },
+        .{ .o = .{ .stream_experts = .on, .loopcd = "{\"mode\":\"logits\"}", .share_global_kv = true }, .want = "{\"stream_experts\":true,\"loopcd\":{\"mode\":\"logits\"},\"share_global_kv\":true}" },
     }) |k| {
         const got = try parseSettingsOf(a, k.o);
         defer a.free(got);

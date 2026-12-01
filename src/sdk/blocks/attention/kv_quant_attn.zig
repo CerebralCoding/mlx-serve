@@ -184,7 +184,12 @@ fn kernelNamed(cache: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, inputs: 
     return k;
 }
 
-fn qkvAttnDecodeMma(s: mlx.mlx_stream, q: mlx.mlx_array, view: *const DenseKVView, scale: f32, mask: ?mlx.mlx_array, mask_kind: u8, sinks: ?mlx.mlx_array, h_q: c_int, h_kv: c_int, dk: c_int, dv: c_int, t_k: c_int, qdt: mlx.mlx_dtype) !mlx.mlx_array {
+/// One dense uncached self key/value row (`[1, Hkv, 1, D]`) and per-head additive bias (`[Hq]`) merged directly
+/// inside `qkv_merge.metal` alongside `sinks`, avoiding any copy of the quantized cache when a layer reads another
+/// layer's KV cache with its own current-token K/V.
+pub const SelfTail = struct { k: mlx.mlx_array, v: mlx.mlx_array, bias: mlx.mlx_array };
+
+fn qkvAttnDecodeMma(s: mlx.mlx_stream, q: mlx.mlx_array, view: *const DenseKVView, scale: f32, mask: ?mlx.mlx_array, mask_kind: u8, sinks: ?mlx.mlx_array, tail: ?SelfTail, h_q: c_int, h_kv: c_int, dk: c_int, dv: c_int, t_k: c_int, qdt: mlx.mlx_dtype) !mlx.mlx_array {
     const kernel = try kernelNamed(&qkv_dec_mma_kernel, "qkv_attn_dec_mma", &.{ "q", "kq", "ksc", "kbi", "vq", "vsc", "vbi", "scl", "tk", "msk" }, &.{ "m_out", "l_out", "o_out" }, QKV_DEC_MMA_KERNEL_SOURCE, "#include <metal_simdgroup_matrix>\n", false);
     const gqa = @divExact(h_q, h_kv);
     const nsplit = qkvDecMmaSplits(t_k);
@@ -228,7 +233,7 @@ fn qkvAttnDecodeMma(s: mlx.mlx_stream, q: mlx.mlx_array, view: *const DenseKVVie
         _ = mlx.mlx_array_free(a);
     };
     for (&parts, 0..) |*a, i| try mlx.check(mlx.mlx_vector_array_get(a, outputs_vec, i));
-    const o_t = try mergeFusedSinks(s, parts[0], parts[1], parts[2], qdt, sinks);
+    const o_t = try mergeFusedSinks(s, parts[0], parts[1], parts[2], qdt, sinks, if (tail != null) q else null, tail, scale, gqa);
     defer _ = mlx.mlx_array_free(o_t);
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
@@ -243,13 +248,13 @@ fn qkvAttnDecodeMma(s: mlx.mlx_stream, q: mlx.mlx_array, view: *const DenseKVVie
 
 /// `qkvMergeArrays` in one dispatch: one threadgroup per row, one thread per output element.
 pub fn qkvMergeFused(s: mlx.mlx_stream, m_b: mlx.mlx_array, l_b: mlx.mlx_array, o_b: mlx.mlx_array, qdt: mlx.mlx_dtype) !mlx.mlx_array {
-    return mergeFusedSinks(s, m_b, l_b, o_b, qdt, null);
+    return mergeFusedSinks(s, m_b, l_b, o_b, qdt, null, null, null, 1.0, 1);
 }
 
-/// `qkvMergeFused` with a sink logit a row (`[ROWS]`): one more key of zero value.
-fn mergeFusedSinks(s: mlx.mlx_stream, m_b: mlx.mlx_array, l_b: mlx.mlx_array, o_b: mlx.mlx_array, qdt: mlx.mlx_dtype, sinks: ?mlx.mlx_array) !mlx.mlx_array {
+/// `qkvMergeFused` with an optional sink logit per row (`[ROWS]`) and optional dense self tail (`SelfTail`).
+fn mergeFusedSinks(s: mlx.mlx_stream, m_b: mlx.mlx_array, l_b: mlx.mlx_array, o_b: mlx.mlx_array, qdt: mlx.mlx_dtype, sinks: ?mlx.mlx_array, q_self: ?mlx.mlx_array, tail: ?SelfTail, scale: f32, gqa: c_int) !mlx.mlx_array {
     const os = mlx.getShape(o_b);
-    const kernel = try kernelNamed(&qkv_merge_kernel, "qkv_merge_partials", &.{ "m_in", "l_in", "o_in", "sink" }, &.{"out"}, QKV_MERGE_KERNEL_SOURCE, "", true);
+    const kernel = try kernelNamed(&qkv_merge_kernel, "qkv_merge_partials", &.{ "m_in", "l_in", "o_in", "sink", "q", "ks", "vs", "bs", "scl" }, &.{"out"}, QKV_MERGE_KERNEL_SOURCE, "", true);
     const config = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(config);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &[_]c_int{ os[0], os[2] }, 2, qdt));
@@ -259,9 +264,14 @@ fn mergeFusedSinks(s: mlx.mlx_stream, m_b: mlx.mlx_array, l_b: mlx.mlx_array, o_
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NS", os[1]));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DV", os[2]));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "HAS_SINK", @intFromBool(sinks != null)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "HAS_SELF", @intFromBool(tail != null)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GQA", gqa));
     const dummy = mlx.mlx_array_new_data(&[_]f32{0}, &[_]c_int{1}, 1, .float32);
     defer _ = mlx.mlx_array_free(dummy);
-    const inputs_arr = [_]mlx.mlx_array{ m_b, l_b, o_b, sinks orelse dummy };
+    const scl = mlx.mlx_array_new_data(&[_]f32{scale}, &[_]c_int{1}, 1, .float32);
+    defer _ = mlx.mlx_array_free(scl);
+    const t = tail orelse SelfTail{ .k = dummy, .v = dummy, .bias = dummy };
+    const inputs_arr = [_]mlx.mlx_array{ m_b, l_b, o_b, sinks orelse dummy, q_self orelse dummy, t.k, t.v, t.bias, scl };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
     var res = mlx.mlx_vector_array_new();
@@ -285,13 +295,18 @@ pub fn qkvAttnDecodeKernel(
     mask_mode: []const u8,
     mask_arr: mlx.mlx_array,
 ) !?mlx.mlx_array {
-    return decodeKernel(s, q, view, scale, mask_mode, mask_arr, null);
+    return decodeKernel(s, q, view, scale, mask_mode, mask_arr, null, null);
 }
 
 /// `qkvAttnDecodeKernel` under an additive bias a head (`[1, Hq, 1, Tk]`) and a sink logit a head (`[Hq]`, a dtype that
 /// promotes to q's: MLX's rule), the read of `scaled_dot_product_attention(.., "array", bias, sinks)`. Null = declined.
 pub fn qkvAttnDecodeBiased(s: mlx.mlx_stream, q: mlx.mlx_array, view: *const DenseKVView, scale: f32, bias: mlx.mlx_array, sinks: mlx.mlx_array) !?mlx.mlx_array {
-    return decodeKernel(s, q, view, scale, "array", bias, sinks);
+    return decodeKernel(s, q, view, scale, "array", bias, sinks, null);
+}
+
+/// `qkvAttnDecodeBiased` with one extra dense self key/value/bias row merged directly inside `qkv_merge.metal`.
+pub fn qkvAttnDecodeBiasedTail(s: mlx.mlx_stream, q: mlx.mlx_array, view: *const DenseKVView, scale: f32, bias: mlx.mlx_array, sinks: mlx.mlx_array, tail: SelfTail) !?mlx.mlx_array {
+    return decodeKernel(s, q, view, scale, "array", bias, sinks, tail);
 }
 
 fn decodeKernel(
@@ -302,10 +317,11 @@ fn decodeKernel(
     mask_mode: []const u8,
     mask_in: mlx.mlx_array,
     sinks_in: ?mlx.mlx_array,
+    tail_in: ?SelfTail,
 ) !?mlx.mlx_array {
     if (!qkvDecKernelEnabled()) return null;
     if (!view.has_quant_triple) return null;
-    if (!qkvVerifyForced() and mlx.mlx_array_ndim(q) == 4 and mlx.mlx_array_ndim(view.k_triple_q) == 4 and
+    if (tail_in == null and !qkvVerifyForced() and mlx.mlx_array_ndim(q) == 4 and mlx.mlx_array_ndim(view.k_triple_q) == 4 and
         qkvMppWins(mlx.getShape(q)[2], mlx.getShape(view.k_triple_q)[2]) and !qkvDecMmaTakes(q, view, sinks_in != null))
     {
         if (try qkvAttnMppKernel(s, q, view, scale, mask_mode)) |o| return o;
@@ -358,6 +374,11 @@ fn decodeKernel(
     if (sinks_in) |sk| {
         if (sk.ctx == null or mlx.mlx_array_size(sk) != @as(usize, @intCast(h_q))) return null;
     }
+    if (tail_in) |tl| {
+        if (dk != dv or dv > 1024) return null;
+        if (tl.k.ctx == null or tl.v.ctx == null or tl.bias.ctx == null) return null;
+        if (mlx.mlx_array_size(tl.k) != @as(usize, @intCast(h_kv * dv)) or mlx.mlx_array_size(tl.v) != @as(usize, @intCast(h_kv * dv)) or mlx.mlx_array_size(tl.bias) != @as(usize, @intCast(h_q))) return null;
+    }
     // The kernels index a bias and the sinks as row-major (the view's own strides are the cache's).
     var owned: [2]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new() };
     defer for (owned) |a| {
@@ -376,7 +397,7 @@ fn decodeKernel(
     }
 
     if (qkvDecMmaTakes(q, view, sinks_in != null)) {
-        return try qkvAttnDecodeMma(s, q, view, scale, if (mask_kind != 0) mask_arr else null, mask_kind, sinks, h_q, h_kv, dk, dv, t_k, qdt);
+        return try qkvAttnDecodeMma(s, q, view, scale, if (mask_kind != 0) mask_arr else null, mask_kind, sinks, tail_in, h_q, h_kv, dk, dv, t_k, qdt);
     }
 
     const kernel = getQkvDecKernel() catch return null;
@@ -446,7 +467,18 @@ fn decodeKernel(
     var outputs_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outputs_vec);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, qkv_dec_cfg.?, s));
-    const o_t = try qkvMergePartials(s, outputs_vec, qdt, sinks);
+    const o_t = if (tail_in != null) blk: {
+        var m_b = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(m_b);
+        var l_b = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(l_b);
+        var o_b = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(o_b);
+        try mlx.check(mlx.mlx_vector_array_get(&m_b, outputs_vec, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&l_b, outputs_vec, 1));
+        try mlx.check(mlx.mlx_vector_array_get(&o_b, outputs_vec, 2));
+        break :blk try mergeFusedSinks(s, m_b, l_b, o_b, qdt, sinks, q, tail_in, scale, gqa);
+    } else try qkvMergePartials(s, outputs_vec, qdt, sinks);
     defer _ = mlx.mlx_array_free(o_t);
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);

@@ -29,7 +29,11 @@ for (uint d4 = lane; d4 < D4; d4 += 32u) {
         const float w = precise::exp2(ML[(s * LH + lh) * 2u] - m);
         num += w * (*((const device float4*)(PART + (size_t(s) * LH + lh) * D + col)));
     }
-    const float4 g = *((const device float4*)(GATE + size_t(lh) * D + col));
     const vec<T, 4> q = vec<T, 4>(num / den_sum);
-    *((device vec<T, 4>*)(OUT + size_t(lh) * D + col)) = vec<T, 4>(float4(q) * g);
+    if constexpr (GATED) {
+        const float4 g = *((const device float4*)(GATE + size_t(lh) * D + col));
+        *((device vec<T, 4>*)(OUT + size_t(lh) * D + col)) = vec<T, 4>(float4(q) * g);
+    } else {
+        *((device vec<T, 4>*)(OUT + size_t(lh) * D + col)) = q;
+    }
 }

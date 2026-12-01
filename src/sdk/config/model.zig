@@ -591,6 +591,9 @@ pub const ModelConfig = struct {
     // Gemma 4: explicit layer type map (bit = 1 means full/global attention)
     has_explicit_layer_types: bool = false,
     layer_is_global: [128]bool = @splat(false),
+    /// Per-layer KV sharing map set from `LayerCache.kv_source >= 0` (covers non-trailing shared layers too).
+    has_explicit_kv_shared: bool = false,
+    layer_kv_shared: [128]bool = @splat(false),
 
     // Vision encoder (Gemma 4 SigLIP)
     has_vision: bool = false,
@@ -842,6 +845,12 @@ pub const ModelConfig = struct {
         return null;
     }
 
+    /// Whether `layer_idx` shares another layer's KV cache (owns no KV storage of its own).
+    pub fn isKvSharedLayer(self: ModelConfig, layer_idx: u32) bool {
+        if (self.has_explicit_kv_shared and layer_idx < self.layer_kv_shared.len) return self.layer_kv_shared[layer_idx];
+        return self.getKVSourceLayer(layer_idx) != null;
+    }
+
     /// Get effective head_dim for a layer (global layers may use global_head_dim).
     pub fn layerHeadDim(self: ModelConfig, layer_idx: u32) u32 {
         if (self.global_head_dim > 0 and self.isGlobalLayer(layer_idx)) {
@@ -886,7 +895,7 @@ pub const ModelConfig = struct {
         // The interval rule `(i + 1) % interval` stays true only for a seam on a group boundary.
         if (self.full_attention_interval != 0 and span.start % self.full_attention_interval != 0) return error.DistSplitOffInterval;
         const st = span.start;
-        inline for (.{ "num_attention_heads_per_layer", "layer_no_rope", "dsv4_compress_ratios", "layer_is_global", "layer_block_types" }) |f| {
+        inline for (.{ "num_attention_heads_per_layer", "layer_no_rope", "dsv4_compress_ratios", "layer_is_global", "layer_kv_shared", "layer_block_types" }) |f| {
             const arr = &@field(self, f);
             if (st < arr.len) std.mem.copyForwards(@TypeOf(arr[0]), arr[0 .. arr.len - st], arr[st..]);
         }
@@ -1056,7 +1065,7 @@ pub const ModelConfig = struct {
         var sum: u64 = 0;
         for (0..self.num_hidden_layers) |i| {
             const li: u32 = @intCast(i);
-            if (!self.isGlobalLayer(li) and self.getKVSourceLayer(li) == null) sum += self.layerKvRowBytes(li);
+            if (!self.isGlobalLayer(li) and !self.isKvSharedLayer(li)) sum += self.layerKvRowBytes(li);
         }
         return sum;
     }
@@ -1098,7 +1107,7 @@ pub const ModelConfig = struct {
             for (0..self.num_hidden_layers) |i| {
                 const li: u32 = @intCast(i);
                 if (self.slidingRing() and !self.isGlobalLayer(li)) continue;
-                if (self.getKVSourceLayer(li) != null) continue;
+                if (self.isKvSharedLayer(li)) continue;
                 sum += self.layerKvRowBytes(li);
             }
             return sum;

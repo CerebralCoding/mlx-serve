@@ -1601,7 +1601,7 @@ const DflashAttn = struct {
 };
 
 const NAX_DREL = 16;
-const nax_launch = metal.Launch{ .name = "msv_inkling2_relattn_nax", .inputs = &.{ "q", "k", "v", "rel", "rproj", "sinks", "sizes", "scale" }, .outputs = &.{"out"}, .source = source("plugins/inkling2/kernels/relattn_nax.metal"), .header = source("kernels/common/mpp_tensor_ops.metal"), .contiguous = false, .tg_bytes = 0, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 };
+const nax_launch = metal.Launch{ .name = "msv_inkling2_relattn_nax", .inputs = &.{ "q", "k", "v", "kb", "vb", "rel", "rproj", "sinks", "sizes", "scale" }, .outputs = &.{"out"}, .source = source("plugins/inkling2/kernels/relattn_nax.metal"), .header = source("kernels/common/mpp_tensor_ops.metal"), .contiguous = false, .tg_bytes = 0, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 };
 const NAX_ROWS = 16;
 const NAX_BK = 32;
 
@@ -1623,7 +1623,7 @@ const RelNax = struct {
     rproj: []f64 = &.{},
     sinks: []f64 = &.{},
     scale: f64 = @as(f32, 1.0 / @sqrt(@as(f32, SD))),
-    args: [8]mlx.mlx_array = undefined,
+    args: [10]mlx.mlx_array = undefined,
     msg: [256]u8 = undefined,
 
     const Self = @This();
@@ -1677,14 +1677,18 @@ const RelNax = struct {
                 return @intCast(x);
             }
         }.f;
+        const k_in = try self.rig.input(self.dt, &.{ 1, ci(shape.n), ci(shape.k), SD }, self.k);
+        const v_in = try self.rig.input(self.dt, &.{ 1, ci(shape.n), ci(shape.k), SD }, self.v);
         self.args = .{
             try self.rig.input(self.dt, &.{ 1, ci(hq), ci(shape.rows), SD }, self.q),
-            try self.rig.input(self.dt, &.{ 1, ci(shape.n), ci(shape.k), SD }, self.k),
-            try self.rig.input(self.dt, &.{ 1, ci(shape.n), ci(shape.k), SD }, self.v),
+            k_in,
+            v_in,
+            k_in,
+            v_in,
             try self.rig.input(self.dt, &.{ 1, ci(shape.rows), ci(hq), NAX_DREL }, self.rel),
             try self.rig.input(self.dt, &.{ R, NAX_DREL }, self.rproj),
             try self.rig.input(.float32, &.{ 1, ci(shape.rows), ci(hq) }, self.sinks),
-            try self.rig.input(.int32, &.{2}, &.{ @floatFromInt(shape.rows), @floatFromInt(shape.k) }),
+            try self.rig.input(.int32, &.{3}, &.{ @floatFromInt(shape.rows), @floatFromInt(shape.k), @floatFromInt(shape.k) }),
             try self.rig.scalar(@floatCast(self.scale)),
         };
         return true;
@@ -1795,7 +1799,7 @@ const RelNax = struct {
         var g = ops.Graph.init(self.rig.a, self.rig.stream());
         defer g.deinit();
         const x = self.args;
-        const out = [_]mlx.mlx_array{try kernels.naxRead(&g, x[0], x[1], x[2], x[3], x[4], x[5], @intCast(self.window))};
+        const out = [_]mlx.mlx_array{try kernels.naxRead(&g, x[0], x[1], x[2], x[5], x[6], x[7], @intCast(self.window))};
         return self.rig.bytesOf(&out);
     }
 };
@@ -2273,6 +2277,8 @@ const RelSlots = struct {
         g.int("NSG", @as(c_int, SLOT_NSG));
         g.int("KB", @as(c_int, SLOT_KB));
         g.int("WINDOW", cint(shape.k));
+        g.int("OWN", @as(c_int, 0));
+        g.int("KEY_BIAS", @as(c_int, 0));
         return g;
     }
 
@@ -2459,6 +2465,7 @@ const RelComb = struct {
         g.out(&.{ 1, @intCast(shape.rows), @intCast(HQ * shape.k) }, .bfloat16);
         g.dtype("T", .bfloat16);
         g.int("D", @as(c_int, @intCast(shape.k)));
+        g.int("GATED", @as(c_int, 1));
         return g;
     }
 

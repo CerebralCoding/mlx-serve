@@ -41,10 +41,12 @@ pub const Override = struct {
     drafter: ?[]const u8 = null,
     /// A looped model's LoopCD decoding, as its plugin's parse reads it: the entry's JSON value. Owned.
     loopcd: ?[]const u8 = null,
+    /// Share global core KV across loop passes (earlier passes read the last pass's KV cache).
+    share_global_kv: ?bool = null,
 
     pub fn isEmpty(o: Override) bool {
         return o.ctx_size == null and o.kv_quant == null and o.mtp == null and o.mtp_acceptance == null and
-            o.mtp_greedy_tail == null and o.int8_prefill == null and o.lm_head_mxfp8 == null and o.ane == null and o.stream_experts == null and o.engine == null and o.chat_template_kwargs == null and o.drafter == null and o.loopcd == null;
+            o.mtp_greedy_tail == null and o.int8_prefill == null and o.lm_head_mxfp8 == null and o.ane == null and o.stream_experts == null and o.engine == null and o.chat_template_kwargs == null and o.drafter == null and o.loopcd == null and o.share_global_kv == null;
     }
 
     /// Whether the model runs on the Neural Engine: the engine setting's choice, else the `ane` switch.
@@ -244,6 +246,10 @@ fn fromValue(alloc: std.mem.Allocator, v: std.json.Value) Override {
         o.chat_template_kwargs = std.json.Stringify.valueAlloc(alloc, k, .{}) catch null;
     };
     if (obj.get("loopcd")) |l| o.loopcd = std.json.Stringify.valueAlloc(alloc, l, .{}) catch null;
+    if (obj.get("share_global_kv")) |sg| switch (sg) {
+        .bool => |b| o.share_global_kv = b,
+        else => {},
+    };
     return o;
 }
 
@@ -436,7 +442,7 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         };
     };
     var rows_buf: [16]u8 = undefined;
-    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} accept={s} greedy_tail={s} int8={s} lm_head_mxfp8={s} ane={s} stream_experts={s} engine={s} drafter={s} kwargs={s} loopcd={s}\n", .{
+    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} accept={s} greedy_tail={s} int8={s} lm_head_mxfp8={s} ane={s} stream_experts={s} engine={s} drafter={s} kwargs={s} loopcd={s} share_global_kv={s}\n", .{
         model_path,
         o.ctx_size orelse 0,
         if (o.kv_quant) |k| k.wireName() else "default",
@@ -454,6 +460,7 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         o.drafter orelse "auto",
         o.chat_template_kwargs orelse "none",
         o.loopcd orelse "off",
+        if (o.share_global_kv) |b| (if (b) "on" else "off") else "off",
     });
     return o;
 }
@@ -726,6 +733,17 @@ test "model_settings: loopcd is kept as its JSON for the plugin's parse" {
     defer b.deinit(t);
     try std.testing.expectEqualStrings("{\"mode\":\"logits\",\"omega\":0.4}", b.loopcd.?);
     try std.testing.expect(!b.isEmpty());
+}
+
+test "model_settings: share_global_kv is a boolean, other types ignored" {
+    var s = try parse(std.testing.allocator,
+        \\{"/m/a": {"share_global_kv": true}, "/m/b": {"share_global_kv": false}, "/m/c": {"share_global_kv": "yes"}}
+    );
+    defer s.deinit();
+    const t = std.testing.allocator;
+    try std.testing.expectEqual(@as(?bool, true), s.lookup(t, "/m/a").share_global_kv);
+    try std.testing.expectEqual(@as(?bool, false), s.lookup(t, "/m/b").share_global_kv);
+    try std.testing.expect(s.lookup(t, "/m/c").isEmpty());
 }
 
 test "model_settings: bad values ignored, bad JSON = empty" {

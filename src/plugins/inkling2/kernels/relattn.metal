@@ -11,6 +11,7 @@ constexpr int LDK = BK + 8;
 constexpr int LDV = D + 8;
 const int L = sizes[0];
 const int S = sizes[1];
+const int SC = sizes[2];
 const uint tid = thread_position_in_threadgroup.x;
 const uint sg = simdgroup_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
@@ -58,12 +59,14 @@ int first_key = WINDOW > 0 ? max(0, first_diag - WINDOW + 1) : 0;
 first_key = max(first_key, start);
 const device T* k_head = k + batch * k_strides[0] + kv_head * k_strides[1];
 const device T* v_head = v + batch * v_strides[0] + kv_head * v_strides[1];
+const device T* kb_head = kb + batch * kb_strides[0] + kv_head * kb_strides[1];
+const device T* vb_head = vb + batch * vb_strides[0] + kv_head * vb_strides[1];
 int k0 = first_key / BK * BK;
 
-// 1. Plain loop (global layers past distance R): fully unmasked, zero relative bias lookups.
+// 1. Plain loop (global layers past distance R, within cached keys [0, SC)): fully unmasked, zero bias lookups.
 if constexpr (WINDOW == 0) {
     if (k0 >= start) {
-        const int k_plain_lim = first_diag - R - BK + 1;
+        const int k_plain_lim = min(first_diag - R + 1, SC) - BK;
         for (; k0 <= k_plain_lim; k0 += BK) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (int c = tid; c < BK * D / 8; c += TG) {
@@ -145,8 +148,10 @@ for (; k0 <= last_diag; k0 += BK) {
         const int key = k0 + r;
         half4 kh0 = half4(0.0h), kh1 = half4(0.0h), vh0 = half4(0.0h), vh1 = half4(0.0h);
         if (key < S) {
-            auto kp = (const device vec<T, 4>*)(k_head + key * k_strides[2] + col);
-            auto vp = (const device vec<T, 4>*)(v_head + key * v_strides[2] + col);
+            const bool own = key >= SC;
+            const int idx = own ? (key - SC) : key;
+            auto kp = (const device vec<T, 4>*)((own ? kb_head : k_head) + idx * (own ? kb_strides[2] : k_strides[2]) + col);
+            auto vp = (const device vec<T, 4>*)((own ? vb_head : v_head) + idx * (own ? vb_strides[2] : v_strides[2]) + col);
             kh0 = half4(float4(kp[0]));
             kh1 = half4(float4(kp[1]));
             vh0 = half4(float4(vp[0]));

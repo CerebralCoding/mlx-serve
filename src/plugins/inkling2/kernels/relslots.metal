@@ -18,7 +18,7 @@ const device T* vp[8] = {v0, v1, v2, v3, v4, v5, v6, v7};
 const int64_t head[8] = {k0_strides[1], k1_strides[1], k2_strides[1], k3_strides[1], k4_strides[1], k5_strides[1], k6_strides[1], k7_strides[1]};
 const int64_t row[8] = {k0_strides[2], k1_strides[2], k2_strides[2], k3_strides[2], k4_strides[2], k5_strides[2], k6_strides[2], k7_strides[2]};
 const int S = KEYS[slot];
-const int first = WINDOW > 0 ? max(0, S - WINDOW) : 0;
+const int first = WINDOW > 0 ? max(0, S - (OWN ? (WINDOW - 1) : WINDOW)) : 0;
 const int kbeg = first + split * KB;
 const int kend = min(S, kbeg + KB);
 const float qscale = scale * LOG2E;
@@ -44,6 +44,40 @@ for (int g = 0; g < G; g++) {
         l[g] = 1.0f;
     }
 }
+if constexpr (OWN) {
+    // Shared-KV visits pass up to 7 slots in k0..k6/v0..v6 and every slot's own 1-row K/V in k7/v7 [1, HKV, NS, D].
+    if (split == 0 && sg == 0) {
+        const device T* ko = k7 + size_t(kvh) * k7_strides[1] + size_t(slot) * k7_strides[2];
+        const device T* vo = v7 + size_t(kvh) * k7_strides[1] + size_t(slot) * k7_strides[2];
+        float kd[DL], vd[DL];
+        if constexpr (D == 128) {
+            const float4 k4 = float4(*(const device vec<T, 4>*)(ko + lane * 4));
+            const float4 v4 = float4(*(const device vec<T, 4>*)(vo + lane * 4));
+            kd[0] = k4.x; kd[1] = k4.y; kd[2] = k4.z; kd[3] = k4.w;
+            vd[0] = v4.x; vd[1] = v4.y; vd[2] = v4.z; vd[3] = v4.w;
+        } else {
+            for (int i = 0; i < DL; i++) {
+                const int c = lane * DL + i;
+                kd[i] = c < D ? float(ko[c]) : 0.0f;
+                vd[i] = c < D ? float(vo[c]) : 0.0f;
+            }
+        }
+        for (int g = 0; g < G; g++) {
+            float dot = 0.0f;
+            for (int i = 0; i < DL; i++) dot += qv[g][i] * kd[i];
+            float s = simd_sum(dot);
+            const int h = kvh * G + g;
+            if constexpr (KEY_BIAS) s += float(rel[(slot * HQ + h) * (S + 1) + S]) * LOG2E;
+            else s += float(rel[(slot * HQ + h) * R]) * LOG2E;
+            const float mn = max(m[g], s);
+            const float f = fast::exp2(m[g] - mn);
+            const float p = fast::exp2(s - mn);
+            l[g] = l[g] * f + p;
+            for (int i = 0; i < DL; i++) acc[g][i] = acc[g][i] * f + p * vd[i];
+            m[g] = mn;
+        }
+    }
+}
 const device T* kh = kp[slot] + size_t(kvh) * head[slot];
 const device T* vh = vp[slot] + size_t(kvh) * head[slot];
 const size_t step = row[slot];
@@ -61,12 +95,13 @@ for (int j = kbeg + int(sg); j < kend; j += NSG) {
             vd[i] = c < D ? float(vh[size_t(j) * step + c]) : 0.0f;
         }
     }
-    const int d = S - 1 - j;
+    const int d = (OWN ? S : S - 1) - j;
     for (int g = 0; g < G; g++) {
         float dot = 0.0f;
         for (int i = 0; i < DL; i++) dot += qv[g][i] * kd[i];
         float s = simd_sum(dot);
-        if (d < R) s += float(rel[(slot * HQ + kvh * G + g) * R + d]) * LOG2E;
+        if constexpr (KEY_BIAS) s += float(rel[(slot * HQ + kvh * G + g) * (S + 1) + j]) * LOG2E;
+        else if (d < R) s += float(rel[(slot * HQ + kvh * G + g) * R + d]) * LOG2E;
         const float mn = max(m[g], s);
         const float f = fast::exp2(m[g] - mn);
         const float p = fast::exp2(s - mn);

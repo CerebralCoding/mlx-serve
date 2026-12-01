@@ -2,9 +2,10 @@
 // rel_states . rproj, a sink logit per row, no mask or bias matrix built), a SIMD group a tile of 16 rows of one head.
 // S = Q K^T is one 16 x 32 x D matmul2d and P V one 16 x D x 32, both reading K and V from device memory, P entering in
 // T straight from the score tile's registers; the scores, the online softmax and the sums stay in f32.
-// q [1, HQ, L, D] and k, v [1, HKV, S, D] (T, any strides over a unit last axis), the rows at the last L of the S keys;
+// q [1, HQ, L, D] and k, v [1, HKV, SC, D] (T, any strides over a unit last axis), plus optional own keys/values
+// kb, vb [1, HKV, S - SC, D] (unread when SC == S), the rows at the last L of the S keys;
 // rel [1, L, HQ, DREL] (T, contiguous) each row's clipped relative state, rproj [R, DREL] (T, contiguous) the transposed
-// projection; sinks [1, L, HQ] f32; sizes = { L, S }. WINDOW > 0 keeps the keys fewer than WINDOW behind a row.
+// projection; sinks [1, L, HQ] f32; sizes = { L, S, SC }. WINDOW > 0 keeps the keys fewer than WINDOW behind a row.
 // grid (ceil(L / 64) * 128, HQ, 1), threadgroup (128, 1, 1); out [1, L, HQ, D] (T).
 // Global layers run a separate plain loop past distance R so long-context tiles carry zero bias registers or branches.
 using ext = metal::dextents<int32_t, 2>;
@@ -14,6 +15,7 @@ constexpr int BK = 32;
 constexpr float LOG2E = 1.4426950408889634f;
 const int L = sizes[0];
 const int S = sizes[1];
+const int SC = sizes[2];
 const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
 const int head = threadgroup_position_in_grid.y;
 const int kvh = head / (HQ / HKV);
@@ -26,8 +28,8 @@ const short fn = (((lane >> 2) & 2) | (lane & 1)) * 4;
 const float sc = scale * LOG2E;
 
 dtensor tQ((device T*)q + head * q_strides[1], ext(D, L), strides{1, int(q_strides[2])});
-dtensor tK((device T*)k + kvh * k_strides[1], ext(D, S), strides{1, int(k_strides[2])});
-dtensor tV((device T*)v + kvh * v_strides[1], ext(D, S), strides{1, int(v_strides[2])});
+dtensor tK((device T*)k + kvh * k_strides[1], ext(D, SC), strides{1, int(k_strides[2])});
+dtensor tV((device T*)v + kvh * v_strides[1], ext(D, SC), strides{1, int(v_strides[2])});
 dtensor tO(out + head * D, ext(D, L), strides{1, HQ * D});
 
 constexpr auto dqk = matmul2d_descriptor(16, BK, D, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
@@ -59,9 +61,9 @@ const int d0 = S - L + row0;
 const int d_last = S - L + metal::min(row0 + 16, L) - 1;
 int k0 = WINDOW > 0 ? metal::max(0, d0 - WINDOW + 1) / BK * BK : 0;
 
-// 1. Plain loop (global layers past distance R): always full, unmasked, zero relative bias.
+// 1. Plain loop (global layers past distance R, within cached keys [0, SC)): always full, unmasked, zero bias.
 if constexpr (WINDOW == 0) {
-    const int k_plain_lim = d0 - R - BK + 1;
+    const int k_plain_lim = metal::min(d0 - R + 1, SC) - BK;
     for (; k0 <= k_plain_lim; k0 += BK) {
         auto Sc = qk.template get_destination_cooperative_tensor<qct_t, kslice_t, float>();
 #pragma clang loop unroll(full)
@@ -103,7 +105,7 @@ if constexpr (WINDOW == 0) {
     }
 }
 
-// 2. Near/causal loop: tiles within distance R or containing causal/window boundary.
+// 2. Near/causal loop: cached keys [k0, min(d_last + 1, SC)), then own keys [SC, d_last + 1) when SC < S.
 if (k0 <= d_last) {
     const device T* rsa = rel + (size_t(oka ? ra : 0) * HQ + head) * DREL;
     const device T* rsb = rel + (size_t(okb ? rb : 0) * HQ + head) * DREL;
@@ -114,8 +116,9 @@ if (k0 <= d_last) {
 #pragma clang loop unroll(full)
         for (int d = 0; d < DREL / 4; d++) { ra4[d] = sa4[d]; rb4[d] = sb4[d]; }
     }
-    for (; k0 <= d_last; k0 += BK) {
-        const bool tail = k0 + BK > S;
+    const int c_lim = metal::min(d_last + 1, SC);
+    for (; k0 < c_lim; k0 += BK) {
+        const bool tail = k0 + BK > SC;
         auto Sc = qk.template get_destination_cooperative_tensor<qct_t, kslice_t, float>();
 #pragma clang loop unroll(full)
         for (uint16_t i = 0; i < Sc.get_capacity(); i++) Sc[i] = 0;
@@ -128,7 +131,7 @@ if (k0 <= d_last) {
             const int h = (i / 4) % 2;
             const int col = k0 + (i / 8) * 16 + fn + i % 4;
             const int dist = (h ? dgb : dga) - col;
-            const bool ok = (h ? okb : oka) && dist >= 0 && (WINDOW == 0 || dist < WINDOW);
+            const bool ok = (h ? okb : oka) && col < SC && dist >= 0 && (WINDOW == 0 || dist < WINDOW);
             float e = -INFINITY;
             if (ok) {
                 e = Sc[i] * sc;
@@ -175,6 +178,75 @@ if (k0 <= d_last) {
         auto Pc = pv.template get_left_input_cooperative_tensor<T, T, float>(Ph);
         if (!tail) { auto vs = tV.template slice<D, BK>(0, k0); pv.run(Pc, vs, Oc); }
         else { auto vs = tV.slice(0, k0); pv.run(Pc, vs, Oc); }
+    }
+    if (SC < S && d_last >= SC) {
+        const int n_own = S - SC;
+        dtensor tKb((device T*)kb + kvh * kb_strides[1], ext(D, n_own), strides{1, int(kb_strides[2])});
+        dtensor tVb((device T*)vb + kvh * vb_strides[1], ext(D, n_own), strides{1, int(vb_strides[2])});
+        const int own_start = WINDOW > 0 ? metal::max(0, d0 - WINDOW + 1 - SC) / BK * BK : 0;
+        const int own_last = d_last - SC;
+        for (int ko = own_start; ko <= own_last; ko += BK) {
+            const bool tail = ko + BK > n_own;
+            auto Sc = qk.template get_destination_cooperative_tensor<qct_t, kslice_t, float>();
+#pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < Sc.get_capacity(); i++) Sc[i] = 0;
+            if (!tail) { auto ks = tKb.template slice<D, BK>(0, ko); qk.run(Qc, ks, Sc); }
+            else { auto ks = tKb.slice(0, ko); qk.run(Qc, ks, Sc); }
+
+            float mx_[2] = {m[0], m[1]}, f[2], sum[2] = {0.0f, 0.0f};
+#pragma clang loop unroll(full)
+            for (int i = 0; i < BK / 2; i++) {
+                const int h = (i / 4) % 2;
+                const int col = SC + ko + (i / 8) * 16 + fn + i % 4;
+                const int dist = (h ? dgb : dga) - col;
+                const bool ok = (h ? okb : oka) && col < S && dist >= 0 && (WINDOW == 0 || dist < WINDOW);
+                float e = -INFINITY;
+                if (ok) {
+                    e = Sc[i] * sc;
+                    if (dist < R) {
+                        const device T* rp = rproj + size_t(dist) * DREL;
+                        float b = 0.0f;
+                        if constexpr (DREL % 4 == 0) {
+                            const device vec<T, 4>* rp4 = (const device vec<T, 4>*)rp;
+#pragma clang loop unroll(full)
+                            for (int d = 0; d < DREL / 4; d++) b += metal::dot(float4(h ? rb4[d] : ra4[d]), float4(rp4[d]));
+                        } else {
+                            const device T* rv = h ? rsb : rsa;
+#pragma clang loop unroll(full)
+                            for (int d = 0; d < DREL; d++) b += float(rv[d]) * float(rp[d]);
+                        }
+                        e += b * LOG2E;
+                    }
+                }
+                Sc[i] = e;
+                mx_[h] = metal::max(mx_[h], e);
+            }
+#pragma clang loop unroll(full)
+            for (int r = 0; r < 2; r++) {
+                mx_[r] = metal::max(mx_[r], simd_shuffle_xor(mx_[r], 1));
+                mx_[r] = metal::max(mx_[r], simd_shuffle_xor(mx_[r], 8));
+                f[r] = fast::exp2(m[r] - mx_[r]);
+                m[r] = mx_[r];
+            }
+            auto Ph = qk.template get_destination_cooperative_tensor<qct_t, kslice_t, T>();
+#pragma clang loop unroll(full)
+            for (int i = 0; i < BK / 2; i++) {
+                const float p = fast::exp2(Sc[i] - mx_[(i / 4) % 2]);
+                Ph[i] = T(p);
+                sum[(i / 4) % 2] += p;
+            }
+#pragma clang loop unroll(full)
+            for (int r = 0; r < 2; r++) {
+                sum[r] += simd_shuffle_xor(sum[r], 1);
+                sum[r] += simd_shuffle_xor(sum[r], 8);
+                den[r] = den[r] * f[r] + sum[r];
+            }
+#pragma clang loop unroll(full)
+            for (int i = 0; i < D / 2; i++) Oc[i] *= f[(i / 4) % 2];
+            auto Pc = pv.template get_left_input_cooperative_tensor<T, T, float>(Ph);
+            if (!tail) { auto vs = tVb.template slice<D, BK>(0, ko); pv.run(Pc, vs, Oc); }
+            else { auto vs = tVb.slice(0, ko); pv.run(Pc, vs, Oc); }
+        }
     }
 }
 

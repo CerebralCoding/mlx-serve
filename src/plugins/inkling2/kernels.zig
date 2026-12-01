@@ -105,11 +105,11 @@ pub var downs_kernel: Kernel = .{ .name = "msv_inkling2_downs", .ins = &.{ "ACT"
 pub var group_kernel: Kernel = .{ .name = "msv_inkling2_group", .ins = &.{"IDX"}, .outs = &.{ "TEXP", "TCNT", "TPICK" }, .source = kernelSource("plugins/inkling2/kernels/group.metal") };
 pub var ups_grp_kernel: Kernel = .{ .name = "msv_inkling2_ups_grp", .ins = &.{ "X", "WQ", "WS", "WB", "TEXP", "TCNT", "TPICK", "SC", "PR" }, .outs = &.{"ACT"}, .source = kernelSource("plugins/inkling2/kernels/ups_grp.metal"), .header = bank_header };
 pub var downs_grp_kernel: Kernel = .{ .name = "msv_inkling2_downs_grp", .ins = &.{ "ACT", "WQ", "WS", "WB", "TEXP", "TCNT", "TPICK" }, .outs = &.{"DN"}, .source = kernelSource("plugins/inkling2/kernels/downs_grp.metal"), .header = bank_header };
-pub var relattn_kernel: Kernel = .{ .name = "msv_inkling2_relattn", .ins = &.{ "q", "k", "v", "rel", "sinks", "key_start", "sizes", "scale", "GATE" }, .outs = &.{"out"}, .source = kernelSource("plugins/inkling2/kernels/relattn.metal"), .contiguous = false };
+pub var relattn_kernel: Kernel = .{ .name = "msv_inkling2_relattn", .ins = &.{ "q", "k", "v", "kb", "vb", "rel", "sinks", "key_start", "sizes", "scale", "GATE" }, .outs = &.{"out"}, .source = kernelSource("plugins/inkling2/kernels/relattn.metal"), .contiguous = false };
 pub var tile_scan_kernel: Kernel = .{ .name = "msv_inkling2_tile_scan", .ins = &.{ "idx", "params" }, .outs = &.{ "tiles", "tile_count" }, .source = kernelSource("plugins/inkling2/kernels/tile_scan.metal") };
 pub var moe_wide_kernel: Kernel = .{ .name = "msv_inkling2_moe_wide", .ins = &.{ "X", "W", "WS", "WB", "tiles", "tile_count", "SC", "PR", "RMAP" }, .outs = &.{"Y"}, .source = kernelSource("plugins/inkling2/kernels/moe_wide.metal"), .header = bank_header };
 pub var router_kernel: Kernel = .{ .name = "msv_inkling2_router", .ins = &.{ "X", "RT" }, .outs = &.{"SC"}, .source = kernelSource("plugins/inkling2/kernels/router.metal") };
-pub var relattn_nax_kernel: Kernel = .{ .name = "msv_inkling2_relattn_nax", .ins = &.{ "q", "k", "v", "rel", "rproj", "sinks", "sizes", "scale" }, .outs = &.{"out"}, .source = kernelSource("plugins/inkling2/kernels/relattn_nax.metal"), .header = kernelSource("kernels/common/mpp_tensor_ops.metal"), .contiguous = false };
+pub var relattn_nax_kernel: Kernel = .{ .name = "msv_inkling2_relattn_nax", .ins = &.{ "q", "k", "v", "kb", "vb", "rel", "rproj", "sinks", "sizes", "scale" }, .outs = &.{"out"}, .source = kernelSource("plugins/inkling2/kernels/relattn_nax.metal"), .header = kernelSource("kernels/common/mpp_tensor_ops.metal"), .contiguous = false };
 pub var relsplit_nax_kernel: Kernel = .{ .name = "msv_inkling2_relsplit_nax", .ins = &.{ "q", "k0", "k1", "k2", "k3", "v0", "v1", "v2", "v3", "q0", "q1", "q2", "q3", "kb", "vb", "rel", "sinks", "GATE", "TMETA", "sizes", "params" }, .outs = &.{ "PART", "ML", "OUT" }, .source = kernelSource("plugins/inkling2/kernels/relsplit_nax.metal"), .header = kernelSource("kernels/common/mpp_tensor_ops.metal"), .contiguous = false };
 pub var relsplit_lanes_kernel: Kernel = .{ .name = "msv_inkling2_relsplit_lanes", .ins = &.{ "q", "k0", "k1", "k2", "k3", "v0", "v1", "v2", "v3", "q0", "q1", "q2", "q3", "kb", "vb", "rel", "sinks", "GATE", "TMETA", "sizes", "params" }, .outs = &.{ "PART", "ML", "OUT" }, .source = kernelSource("plugins/inkling2/kernels/relsplit_lanes.metal"), .header = lanes_header, .contiguous = false };
 pub var relsplit_kernel: Kernel = .{ .name = "msv_inkling2_relsplit", .ins = &.{ "q", "k", "v", "kb", "vb", "rel", "sinks", "sizes", "scale" }, .outs = &.{ "PART", "ML" }, .source = kernelSource("plugins/inkling2/kernels/relsplit.metal"), .contiguous = false };
@@ -563,34 +563,42 @@ pub fn relative(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Array, r
 /// `relative` with an optional fused output gate `out_gate` `[S * H * hd]` f32: when given, returns the gated output
 /// `[1, S, H * hd]` directly (fused into `relattn.metal` on non-NAX GPUs, or via `gated` on NAX / small-row paths).
 pub fn relativeWith(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Array, rel_states: Array, sinks: Array, k: Array, v: Array, offset: c_int, flash: bool, out_gate: ?Array) !Array {
+    return relativeWithOwn(g, L, cfg, q_rows, rel_states, sinks, k, v, null, offset, flash, out_gate);
+}
+
+/// `relativeWith` with an optional second K/V source `own` (shared-KV visits read cached `(k, v)` plus `own` in place).
+pub fn relativeWithOwn(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Array, rel_states: Array, sinks: Array, k: Array, v: Array, own: ?[2]Array, offset: c_int, flash: bool, out_gate: ?Array) !Array {
     const s = ops.shape(q_rows)[1];
-    if (s > small_rows) if (try relativeNax(g, L, cfg, q_rows, rel_states, sinks, k, v, offset)) |o| {
+    if (s > small_rows) if (try relativeNaxOwn(g, L, cfg, q_rows, rel_states, sinks, k, v, own, offset)) |o| {
         return if (out_gate) |gt| gated(g, o, gt, s) else o;
     };
     const dt = ops.dtype(q_rows);
     const hd: c_int = @intCast(cfg.head_dim);
     if (ops.dtype(k) != dt or ops.dtype(v) != dt or @rem(hd, 8) != 0) return error.Inkling2StepDtype;
+    if (own) |o| if (ops.dtype(o[0]) != dt or ops.dtype(o[1]) != dt) return error.Inkling2StepDtype;
     const heads: c_int = @intCast(cfg.num_attention_heads);
-    const keys = ops.shape(k)[2];
+    const cached = ops.shape(k)[2];
+    const keys = cached + if (own) |o| ops.shape(o[0])[2] else 0;
     const in = try readInputs(g, L, cfg, q_rows, rel_states, sinks, offset);
     const q = in.q;
     const bias = in.bias;
     const sink_rows = in.sinks;
     const window: c_int = if (L.global) 0 else @intCast(cfg.sliding_window);
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
-    if (s <= small_rows and !flash) {
+    if (s <= small_rows and !flash and own == null) {
         const zero = try g.zeros(&.{ 1, @intCast(cfg.num_key_value_heads), 1, hd }, dt);
         const read = try g.sdpa(q, try g.concat(&.{ k, zero }, 2), try g.concat(&.{ v, zero }, 2), scale, .{ .array = try relMask(g, bias, sink_rows, keys, window, true) });
         const out = try g.transpose(read, &.{ 0, 2, 1, 3 });
         return if (out_gate) |gt| gated(g, out, gt, s) else out;
     }
+    const kb, const vb = own orelse .{ k, v };
     const fused_gate = out_gate != null;
     const wide = s >= 4096;
     const bq: c_int = if (wide) 64 else 32;
     const bk: c_int = 32;
     const tg: c_int = if (wide) 256 else 128;
     const o = try launchGrid(g, &relattn_kernel, &.{
-        q, k, v, bias, sink_rows, try g.zeros(&.{1}, .int32), try g.fromSlice(i32, &.{ s, keys }, &.{2}), try g.scalar(scale, .float32), out_gate orelse sink_rows,
+        q, k, v, kb, vb, bias, sink_rows, try g.zeros(&.{1}, .int32), try g.fromSlice(i32, &.{ s, keys, cached }, &.{3}), try g.scalar(scale, .float32), out_gate orelse sink_rows,
     }, 1, .{.{ .shape = if (fused_gate) &.{ 1, s, heads * hd } else &.{ 1, s, heads, hd }, .dtype = dt }}, .{ @divTrunc(s + bq - 1, bq) * tg, heads, 1 }, .{ tg, 1, 1 }, &.{
         .{ "T", .{ .dtype = dt } },                     .{ "D", .{ .int = hd } },
         .{ "HQ", .{ .int = heads } },                   .{ "HKV", .{ .int = @intCast(cfg.num_key_value_heads) } },
@@ -609,9 +617,18 @@ fn relProjT(g: *Graph, L: *const Layer, dt: Dtype) !Array {
 /// `relative`'s read of a prompt's rows on the NAX tensor unit (`relattn_nax.metal`): `[1, S, H, hd]`, null where it does
 /// not serve the read (a GPU without NAX, a dtype but half or bfloat16, a head width off 16).
 pub fn relativeNax(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Array, rel_states: Array, sinks: Array, k: Array, v: Array, offset: c_int) !?Array {
+    return relativeNaxOwn(g, L, cfg, q_rows, rel_states, sinks, k, v, null, offset);
+}
+
+pub fn relativeNaxOwn(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Array, rel_states: Array, sinks: Array, k: Array, v: Array, own: ?[2]Array, offset: c_int) !?Array {
     const dt = ops.dtype(q_rows);
     const hd: c_int = @intCast(cfg.head_dim);
     if ((dt != .bfloat16 and dt != .float16) or ops.dtype(k) != dt or ops.dtype(v) != dt or @rem(hd, 16) != 0) return null;
+    if (own) |o| {
+        if (ops.dtype(o[0]) != dt or ops.dtype(o[1]) != dt) return null;
+        // MLX binds small inputs (< 4 KB) in `constant` address space, incompatible with `device` NAX tensors.
+        if (ops.shape(k)[2] * @as(c_int, @intCast(cfg.num_key_value_heads)) * hd * 2 < 4096) return null;
+    }
     if (!mlx.streamIsGpu(g.s) or !enabled() or !@import("../../mlx/device.zig").naxAvailable()) return null;
     const s = ops.shape(q_rows)[1];
     var q = try g.transpose(q_rows, &.{ 0, 2, 1, 3 });
@@ -623,20 +640,27 @@ pub fn relativeNax(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Array
     }
     const rproj = try relProjT(g, L, dt);
     const sink_rows = try g.contiguous(try g.astype(sinks, .float32));
-    return try naxRead(g, q, k, v, try g.contiguous(states), rproj, sink_rows, if (L.global) 0 else @intCast(cfg.sliding_window));
+    return try naxReadOwn(g, q, k, v, own, try g.contiguous(states), rproj, sink_rows, if (L.global) 0 else @intCast(cfg.sliding_window));
 }
 
 /// `relattn_nax.metal` over prepared inputs: `q` `[1, H, S, hd]`, `k` and `v` `[1, Hkv, keys, hd]`, `rel_states`
 /// `[1, S, H, d_rel]`, `rproj` `[R, d_rel]` and `sinks` `[1, S, H]` f32; `window` 0 on a global layer. `[1, S, H, hd]`.
 pub fn naxRead(g: *Graph, q: Array, k: Array, v: Array, rel_states: Array, rproj: Array, sinks: Array, window: c_int) !Array {
+    return naxReadOwn(g, q, k, v, null, rel_states, rproj, sinks, window);
+}
+
+pub fn naxReadOwn(g: *Graph, q: Array, k: Array, v: Array, own: ?[2]Array, rel_states: Array, rproj: Array, sinks: Array, window: c_int) !Array {
     const dt = ops.dtype(q);
     const sh = ops.shape(q);
     const heads = sh[1];
     const s = sh[2];
     const hd = sh[3];
+    const cached = ops.shape(k)[2];
+    const total = cached + if (own) |o| ops.shape(o[0])[2] else 0;
+    const kb, const vb = own orelse .{ k, v };
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
     const o = try launchGrid(g, &relattn_nax_kernel, &.{
-        q, k, v, rel_states, rproj, sinks, try g.fromSlice(i32, &.{ s, ops.shape(k)[2] }, &.{2}), try g.scalar(scale, .float32),
+        q, k, v, kb, vb, rel_states, rproj, sinks, try g.fromSlice(i32, &.{ s, total, cached }, &.{3}), try g.scalar(scale, .float32),
     }, 1, .{.{ .shape = &.{ 1, s, heads, hd }, .dtype = dt }}, .{ @divTrunc(s + 63, 64) * 128, heads, 1 }, .{ 128, 1, 1 }, &.{
         .{ "T", .{ .dtype = dt } },                .{ "D", .{ .int = hd } },
         .{ "HQ", .{ .int = heads } },              .{ "HKV", .{ .int = ops.shape(k)[1] } },
@@ -958,10 +982,14 @@ pub fn splitParts(g: *Graph, q: Array, k: Array, v: Array, own: ?[2]Array, bias:
 /// `relcomb.metal`: the splits `parts` of `s` rows joined, normalised and times the output gate, `[1, S, H * hd]`
 /// in `dt`.
 pub fn splitJoin(g: *Graph, parts: [2]Array, gate_sigmoid: Array, s: c_int, dt: Dtype) !Array {
+    return splitJoinOpt(g, parts, gate_sigmoid, s, dt, true);
+}
+
+fn splitJoinOpt(g: *Graph, parts: [2]Array, gate_sigmoid: Array, s: c_int, dt: Dtype, use_gate: bool) !Array {
     const rows = ops.shape(parts[0])[1];
     const hd = ops.shape(parts[0])[2];
     const o = try launchGrid(g, &relcomb_kernel, &.{ parts[0], parts[1], gate_sigmoid }, 1, .{.{ .shape = &.{ 1, s, @divExact(rows, s) * hd }, .dtype = dt }}, .{ 32, rows, 1 }, .{ 32, 1, 1 }, &.{
-        .{ "T", .{ .dtype = dt } }, .{ "D", .{ .int = hd } },
+        .{ "T", .{ .dtype = dt } }, .{ "D", .{ .int = hd } }, .{ "GATED", .{ .int = @intFromBool(use_gate) } },
     });
     return o[0];
 }
@@ -1275,6 +1303,15 @@ fn readRows(g: *Graph, L: *const Layer, cfg: *const Config, p: *const Prep, sink
     return relativeWith(g, L, cfg, p.q, p.rel, sinks, k, v, offset, false, p.gate);
 }
 
+/// Zero-copy two-source read for a shared-KV visit: `k, v` hold the cached history `[0..SC)`, `own` holds this
+/// visit's `S` rows `[SC..SC+S)`. Never concatenates `k` and `own`.
+fn readRowsOwn(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*const layers.Consts, p: *const Prep, sinks: Array, k: Array, v: Array, own: [2]Array, offset: c_int, s: c_int) !Array {
+    if (try splitReadNaxImpl(g, L, cfg, consts, p.q, p.rel, sinks, .{ .dense = .{ .ks = &.{k}, .vs = &.{v} } }, own, &.{offset}, p.gate, s, null)) |o| return o;
+    if (try splitReadLanesM4(g, L, cfg, p.q, p.rel, sinks, &.{k}, &.{v}, own, &.{offset}, p.gate, s, null)) |o| return o;
+    if (try splitRead(g, L, cfg, p.q, p.rel, sinks, k, v, own, offset, p.gate)) |o| return o;
+    return relativeWithOwn(g, L, cfg, p.q, p.rel, sinks, k, v, own, offset, true, p.gate);
+}
+
 /// A draft verify's visit: its rows read the cache without appending and leave here, kept by `g`, what a commit
 /// needs: their keys and values `[1, Hkv, S, hd]` and the conv windows `[1, K - 1 + S, .]` (the state before them,
 /// then every row's conv inputs). When `tree` is set, the verify rows form a per-slot tree.
@@ -1312,13 +1349,15 @@ pub fn commitPaths(c: *block.Ctx, cfg: *const Config, opens: []const Open, paths
     const conv_ids = try c.g.fromSlice(i32, conv_idx[0 .. n * (kt - 1)], &.{ @intCast(n), @intCast(kt - 1), 1 });
     for (opens, 0..) |*o, v| {
         c.layer = @intCast(v);
-        const global = cfg.global[cfg.visit(@intCast(v)).layer];
-        const ks = if (kv_ids) |ids| try c.g.take(o.k, ids, 2) else o.k;
-        const vs = if (kv_ids) |ids| try c.g.take(o.v, ids, 2) else o.v;
-        for (paths, c.caches, from[0..n]) |path, cache, at| {
-            const kept: c_int = @intCast(path.len);
-            var view = try layers.appendKv(c, cache, global, cfg, try c.g.sliceAxis(ks, 2, at, at + kept), try c.g.sliceAxis(vs, 2, at, at + kept), 0);
-            kv.release(c, &view);
+        if (cfg.kvSource(@intCast(v)) == v) {
+            const global = cfg.global[cfg.visit(@intCast(v)).layer];
+            const ks = if (kv_ids) |ids| try c.g.take(o.k, ids, 2) else o.k;
+            const vs = if (kv_ids) |ids| try c.g.take(o.v, ids, 2) else o.v;
+            for (paths, c.caches, from[0..n]) |path, cache, at| {
+                const kept: c_int = @intCast(path.len);
+                var view = try layers.appendKv(c, cache, global, cfg, try c.g.sliceAxis(ks, 2, at, at + kept), try c.g.sliceAxis(vs, 2, at, at + kept), 0);
+                kv.release(c, &view);
+            }
         }
         const lone: c_int = @intCast(paths[0].len);
         try slot_state.put(c, .conv, if (chains and n == 1) try c.g.sliceAxis(o.window, 1, lone, lone + @as(c_int, @intCast(kt - 1))) else try c.g.takeAlong(o.window, conv_ids, 1));
@@ -1335,11 +1374,45 @@ fn attend(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*const la
     const s = c.rows;
     const offset: c_int = @intCast(c.offset());
     const span: u32 = if (L.global) 0 else cfg.sliding_window;
+    const src = cfg.kvSource(c.layer);
+    const shared = src != c.layer;
     if (open) |o| {
         if (s < 2) return error.Inkling2DraftVerify;
-        o.k = try o.g.keep(p.k);
-        o.v = try o.g.keep(p.v);
+        if (!shared) {
+            o.k = try o.g.keep(p.k);
+            o.v = try o.g.keep(p.v);
+        }
         return attendOpen(c, L, cfg, consts, p, sinks, if (o.tree) |t| t.meta else null);
+    }
+    if (shared) {
+        if (offset == 0) {
+            if (s > 1) return readRows(g, L, cfg, p, sinks, p.k, p.v, offset, s);
+            const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+            const row_sinks = try g.reshape(sinks, &.{heads});
+            const attn = try sdpaSinks(g, p.q, p.k, p.v, scale, "array", p.bias, row_sinks, false);
+            return if (raw) attn else gated(g, attn, p.gate, 1);
+        }
+        var view = try kv.view(c, c.cache(), src);
+        defer kv.release(c, &view);
+        if (s > 1) {
+            if (try splitReadNaxImpl(g, L, cfg, consts, p.q, p.rel, sinks, .{ .quant = &.{view} }, .{ p.k, p.v }, &.{offset}, p.gate, s, null)) |o| return o;
+            const dv = kv.dense(view);
+            return readRowsOwn(g, L, cfg, consts, p, sinks, dv.k, dv.v, .{ p.k, p.v }, offset, s);
+        }
+        const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+        const row_sinks = try g.reshape(sinks, &.{heads});
+        const bias_hist = try g.sliceAxis(p.bias, 3, 0, offset);
+        const bias_self = try g.reshape(try g.sliceAxis(p.bias, 3, offset, offset + 1), &.{heads});
+        if (try layers.packedReadTail(g, view, p.q, bias_hist, row_sinks, p.k, p.v, bias_self, scale)) |attn| {
+            return if (raw) attn else gated(g, attn, p.gate, 1);
+        }
+        const dv = kv.dense(view);
+        if (slotsRuns(g, cfg, ops.dtype(p.q), &.{dv.k}, &.{dv.v})) {
+            const sink_rows = try g.contiguous(try g.astype(sinks, .float32));
+            return slotsReadOwn(g, consts, try g.reshape(p.q, &.{ 1, 1, heads, hd }), &.{dv.k}, &.{dv.v}, .{ p.k, p.v }, try g.reshape(p.bias, &.{ 1, 1, heads, offset + 1 }), sink_rows, 0, p.gate, true, raw);
+        }
+        const attn = try sdpaSinks(g, p.q, try g.concat(&.{ dv.k, p.k }, 2), try g.concat(&.{ dv.v, p.v }, 2), scale, "array", p.bias, row_sinks, false);
+        return if (raw) attn else gated(g, attn, p.gate, 1);
     }
     var view = try layers.appendKv(c, c.cache(), L.global, cfg, p.k, p.v, if (span > 0) band.view(span, hd, offset + s, s).span else 0);
     defer kv.release(c, &view);
@@ -1371,8 +1444,9 @@ fn attendOpen(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*cons
     var whole_k: [max_slots]Array = undefined;
     var whole_v: [max_slots]Array = undefined;
     var whole_at: [max_slots]c_int = undefined;
+    const kv_layer = cfg.kvSource(c.layer);
     for (c.caches, c.positions, 0..) |cache, position, i| {
-        views[i] = try kv.view(c, cache, c.layer);
+        views[i] = try kv.view(c, cache, kv_layer);
         made += 1;
         whole_at[i] = @intCast(position);
     }
@@ -1451,21 +1525,28 @@ fn attendSlots(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*con
     const hd: c_int = @intCast(cfg.head_dim);
     const dt = ops.dtype(p.q);
     const span: u32 = if (L.global) 0 else cfg.sliding_window;
+    const src = cfg.kvSource(c.layer);
+    const shared = src != c.layer;
     var views: [max_slots]abi.KvView = undefined;
     var made: usize = 0;
     defer for (views[0..made]) |*v| kv.release(c, v);
     var ks: [max_slots]Array = undefined;
     var vs: [max_slots]Array = undefined;
+    var all_non_empty = true;
     for (c.caches, c.positions, 0..) |cache, position, i| {
         const at: c_int = @intCast(i);
         const offset: c_int = @intCast(position);
-        views[i] = try layers.appendKv(c, cache, L.global, cfg, try g.sliceAxis(p.k, 2, at, at + 1), try g.sliceAxis(p.v, 2, at, at + 1), if (span > 0) band.view(span, hd, offset + 1, 1).span else 0);
+        views[i] = if (shared)
+            try kv.view(c, cache, src)
+        else
+            try layers.appendKv(c, cache, L.global, cfg, try g.sliceAxis(p.k, 2, at, at + 1), try g.sliceAxis(p.v, 2, at, at + 1), if (span > 0) band.view(span, hd, offset + 1, 1).span else 0);
         made += 1;
         const dv = kv.dense(views[i]);
+        if (dv.k.ctx == null) all_non_empty = false;
         ks[i] = dv.k;
         vs[i] = dv.v;
     }
-    const use_slots = slotsRuns(g, cfg, dt, ks[0..n], vs[0..n]);
+    const use_slots = all_non_empty and slotsRuns(g, cfg, dt, ks[0..n], vs[0..n]);
     var q = if (use_slots) p.q else try g.transpose(p.q, &.{ 0, 2, 1, 3 });
     var states = p.rel;
     if (L.global) {
@@ -1488,7 +1569,16 @@ fn attendSlots(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*con
     const bias = try g.matmul(states, rel_proj);
     if (use_slots) {
         const sink_rows = try g.contiguous(try g.astype(sinks, .float32));
-        return slotsReadWithConsts(g, consts, q, ks[0..n], vs[0..n], bias, sink_rows, @intCast(span), p.gate);
+        return slotsReadOwn(g, consts, q, ks[0..n], vs[0..n], if (shared) .{ p.k, p.v } else null, bias, sink_rows, @intCast(span), p.gate, false, false);
+    }
+    if (shared) {
+        for (0..n) |i| {
+            const at: c_int = @intCast(i);
+            const ki = try g.sliceAxis(p.k, 2, at, at + 1);
+            const vi = try g.sliceAxis(p.v, 2, at, at + 1);
+            ks[i] = if (ks[i].ctx != null) try g.concat(&.{ ks[i], ki }, 2) else ki;
+            vs[i] = if (vs[i].ctx != null) try g.concat(&.{ vs[i], vi }, 2) else vi;
+        }
     }
     return slotsChain(g, q, ks[0..n], vs[0..n], bias, sinks, @intCast(span), p.gate);
 }
@@ -1519,7 +1609,9 @@ const slot_groups = 8;
 pub fn slotsRuns(g: *const Graph, cfg: *const Config, dt: Dtype, ks: []const Array, vs: []const Array) bool {
     if (!mlx.streamIsGpu(g.s) or !enabled() or !floating(dt)) return false;
     const group = cfg.num_attention_heads / cfg.num_key_value_heads;
-    if (cfg.head_dim % 8 != 0 or cfg.num_attention_heads % cfg.num_key_value_heads != 0 or group > slot_groups) return false;
+    const dl_pad = ((cfg.head_dim + 31) / 32) * 32;
+    const tg_bytes: u64 = 4 * @as(u64, slot_groups) * group * (2 + dl_pad);
+    if (cfg.head_dim % 8 != 0 or cfg.num_attention_heads % cfg.num_key_value_heads != 0 or group > slot_groups or tg_bytes > 32768) return false;
     for (ks, vs) |k, v| if (ops.dtype(k) != dt or ops.dtype(v) != dt) return false;
     return true;
 }
@@ -1533,13 +1625,18 @@ pub fn slotsRead(g: *Graph, q: Array, ks: []const Array, vs: []const Array, bias
 }
 
 fn slotsReadWithConsts(g: *Graph, consts: ?*const layers.Consts, q: Array, ks: []const Array, vs: []const Array, bias: Array, sinks: Array, window: c_int, gate_sigmoid: Array) !Array {
+    return slotsReadOwn(g, consts, q, ks, vs, null, bias, sinks, window, gate_sigmoid, false, false);
+}
+
+pub fn slotsReadOwn(g: *Graph, consts: ?*const layers.Consts, q: Array, ks: []const Array, vs: []const Array, own: ?[2]Array, bias: Array, sinks: Array, window: c_int, gate_sigmoid: Array, key_bias: bool, raw: bool) !Array {
     const n = ks.len;
+    const per_launch: usize = if (own != null) slots_per_read - 1 else slots_per_read;
     const width = ops.shape(q)[2] * ops.shape(q)[3];
-    var outs: [max_slots / slots_per_read]Array = undefined;
+    var outs: [max_slots / (slots_per_read - 1) + 1]Array = undefined;
     var groups: usize = 0;
     var from: usize = 0;
     while (from < n) : (groups += 1) {
-        const to = @min(n, from + slots_per_read);
+        const to = @min(n, from + per_launch);
         const whole = from == 0 and to == n;
         const lo: c_int = @intCast(from);
         const hi: c_int = @intCast(to);
@@ -1547,8 +1644,9 @@ fn slotsReadWithConsts(g: *Graph, consts: ?*const layers.Consts, q: Array, ks: [
         const bg = if (whole) bias else try g.sliceAxis(bias, 1, lo, hi);
         const sg = if (whole) sinks else try g.sliceAxis(sinks, 1, lo, hi);
         const gg = if (whole) gate_sigmoid else try g.sliceAxis(gate_sigmoid, 0, lo * width, hi * width);
-        const part = try slotPartsWithConsts(g, consts, qg, ks[from..to], vs[from..to], bg, sg, window);
-        outs[groups] = try splitJoin(g, part, gg, hi - lo, ops.dtype(q));
+        const owng: ?[2]Array = if (own) |o| (if (whole) o else .{ try g.sliceAxis(o[0], 2, lo, hi), try g.sliceAxis(o[1], 2, lo, hi) }) else null;
+        const part = try slotPartsOwn(g, consts, qg, ks[from..to], vs[from..to], owng, bg, sg, window, key_bias);
+        outs[groups] = try splitJoinOpt(g, part, gg, hi - lo, ops.dtype(q), !raw);
         from = to;
     }
     return if (groups == 1) outs[0] else g.concat(outs[0..groups], 1);
@@ -1557,18 +1655,19 @@ fn slotsReadWithConsts(g: *Graph, consts: ?*const layers.Consts, q: Array, ks: [
 /// `relslots.metal` for up to `slots_per_read` slots: each split's unnormalised sums `[splits, n * H, hd]` and (max,
 /// sum) `[splits, n * H, 2]`, f32, as `splitParts`'.
 pub fn slotParts(g: *Graph, q: Array, ks: []const Array, vs: []const Array, bias: Array, sinks: Array, window: c_int) ![2]Array {
-    return slotPartsWithConsts(g, null, q, ks, vs, bias, sinks, window);
+    return slotPartsOwn(g, null, q, ks, vs, null, bias, sinks, window, false);
 }
 
-fn slotPartsWithConsts(g: *Graph, consts: ?*const layers.Consts, q: Array, ks: []const Array, vs: []const Array, bias: Array, sinks: Array, window: c_int) ![2]Array {
+fn slotPartsOwn(g: *Graph, consts: ?*const layers.Consts, q: Array, ks: []const Array, vs: []const Array, own: ?[2]Array, bias: Array, sinks: Array, window: c_int, key_bias: bool) ![2]Array {
     const ng: c_int = @intCast(ks.len);
     const heads = ops.shape(q)[2];
     const hd = ops.shape(q)[3];
+    const per_launch: usize = if (own != null) slots_per_read - 1 else slots_per_read;
     var inputs: [21]Array = undefined;
     inputs[0] = q;
     var keys: [slots_per_read]i32 = undefined;
     var splits: c_int = 1;
-    for (0..slots_per_read) |j| {
+    for (0..per_launch) |j| {
         // A launch binds every slot input; the slots past the group read the first one's, unused.
         const at = if (j < ks.len) j else 0;
         inputs[1 + j] = ks[at];
@@ -1576,8 +1675,12 @@ fn slotPartsWithConsts(g: *Graph, consts: ?*const layers.Consts, q: Array, ks: [
         if (j >= ks.len) continue;
         const len = ops.shape(ks[j])[2];
         keys[j] = len;
-        const seen = if (window > 0) @min(len, window) else len;
+        const seen = if (window > 0) @min(len, if (own != null) window - 1 else window) else len;
         splits = @max(splits, @divTrunc(seen + slot_keys - 1, slot_keys));
+    }
+    if (own) |o| {
+        inputs[1 + slots_per_read - 1] = o[0];
+        inputs[1 + 2 * slots_per_read - 1] = o[1];
     }
     inputs[17] = bias;
     inputs[18] = sinks;
@@ -1587,9 +1690,11 @@ fn slotPartsWithConsts(g: *Graph, consts: ?*const layers.Consts, q: Array, ks: [
         .{ .shape = &.{ splits, ng * heads, hd }, .dtype = .float32 },
         .{ .shape = &.{ splits, ng * heads, 2 }, .dtype = .float32 },
     }, .{ splits * 32 * slot_groups, ops.shape(ks[0])[1], ng }, .{ 32 * slot_groups, 1, 1 }, &.{
-        .{ "T", .{ .dtype = ops.dtype(q) } },        .{ "D", .{ .int = hd } },                 .{ "HQ", .{ .int = heads } },
-        .{ "HKV", .{ .int = ops.shape(ks[0])[1] } }, .{ "R", .{ .int = ops.shape(bias)[3] } }, .{ "NS", .{ .int = ng } },
-        .{ "NSG", .{ .int = slot_groups } },         .{ "KB", .{ .int = slot_keys } },         .{ "WINDOW", .{ .int = window } },
+        .{ "T", .{ .dtype = ops.dtype(q) } },                           .{ "D", .{ .int = hd } },                         .{ "HQ", .{ .int = heads } },
+        .{ "HKV", .{ .int = ops.shape(ks[0])[1] } },                     .{ "R", .{ .int = if (key_bias) 0 else ops.shape(bias)[3] } },
+        .{ "NS", .{ .int = ng } },                                       .{ "NSG", .{ .int = slot_groups } },           .{ "KB", .{ .int = slot_keys } },
+        .{ "WINDOW", .{ .int = window } },                               .{ "OWN", .{ .int = @intFromBool(own != null) } },
+        .{ "KEY_BIAS", .{ .int = @intFromBool(key_bias) } },
     });
 }
 

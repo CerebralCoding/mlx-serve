@@ -184,7 +184,9 @@ pub const Config = struct {
     passes: u32 = 1,
     gate_rank: u32 = 0,
     loopcd: LoopCd = .{},
-    /// Non-empty when LoopCD changes what the stored KV means (`CacheFacts.layout_namespace`).
+    /// Share global core KV across loop passes (earlier core passes read the final pass's KV cache).
+    share_global_kv: bool = false,
+    /// Non-empty when LoopCD or KV sharing changes what the stored KV means (`CacheFacts.layout_namespace`).
     cache_ns: []const u8 = "",
     quant: abi.Quant = .{},
     block_json: []const u8 = "{}",
@@ -229,6 +231,15 @@ pub const Config = struct {
     /// Depth blocks opened by layers below `layer`.
     pub fn blocksBefore(c: *const Config, layer: u32) u32 {
         return (layer + c.block_every - 1) / c.block_every;
+    }
+
+    /// Visit whose KV cache `v` reads; equals `v` when `v` owns its own KV cache.
+    pub fn kvSource(c: *const Config, v: u32) u32 {
+        if (!c.share_global_kv or c.core() == 0 or c.passes < 2 or v >= c.visits()) return v;
+        const at = c.visit(v);
+        if (at.layer < c.core_start or at.layer >= c.core_end or !c.global[at.layer]) return v;
+        if (at.pass + 1 == c.passes) return v;
+        return c.core_start + (c.passes - 1) * c.core() + (at.layer - c.core_start);
     }
 
     pub fn kvDim(c: *const Config) u32 {
@@ -438,6 +449,17 @@ fn loopCdFor(a: std.mem.Allocator, settings_json: []const u8, c: *const Config) 
     return lc;
 }
 
+/// The `share_global_kv` model setting (bool): shares global core KV across loop passes.
+fn shareGlobalKvFor(a: std.mem.Allocator, settings_json: []const u8, c: *const Config) !bool {
+    if (settings_json.len == 0) return false;
+    const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, settings_json, .{});
+    if (doc != .object) return error.InvalidShareGlobalKv;
+    const v = doc.object.get("share_global_kv") orelse return false;
+    if (v != .bool) return error.InvalidShareGlobalKv;
+    if (v.bool and (c.core() == 0 or c.passes < 2)) return error.ShareGlobalKvNeedsTwoPasses;
+    return v.bool;
+}
+
 fn unsupported(comptime why: []const u8) abi.Verdict {
     return abi.Verdict.refuse(.unsupported, "inkling2_loop: " ++ why);
 }
@@ -483,6 +505,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     c.passes = 1;
     c.gate_rank = 0;
     c.loopcd = .{};
+    c.share_global_kv = false;
     c.cache_ns = "";
     c.quant = .{};
     c.block_json = "{}";
@@ -538,6 +561,10 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         error.LoopCdNeedsTwoPasses => unsupported("the loopcd model setting needs a loop of at least 2 passes"),
         error.LoopCdRefPassOutOfRange => unsupported("the loopcd model setting's ref_pass is not a pass before the last"),
         else => unsupported("the loopcd model setting is not a mode or {mode, omega, ref_pass}"),
+    };
+    c.share_global_kv = shareGlobalKvFor(arena.allocator(), settings_json.slice(), &c) catch |e| return switch (e) {
+        error.ShareGlobalKvNeedsTwoPasses => unsupported("the share_global_kv model setting needs a loop of at least 2 passes"),
+        else => unsupported("the share_global_kv model setting is not a boolean"),
     };
     if (c.cacheEntries() > max_visits) return unsupported("too many layer visits");
 
@@ -597,11 +624,14 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         gpa.destroy(cfg_out);
         return abi.Verdict.refuse(.failed, "inkling2_loop: out of memory");
     };
-    // LoopCD changes the logits the cached rows were served with and adds the coda's entries: a fresh SSD root.
-    if (c.loopcd.mode != .off) {
-        cfg_out.cache_ns = std.fmt.allocPrint(gpa, "loopcd-{s}-r{d}-w{d:.4}", .{
-            @tagName(c.loopcd.mode), c.loopcd.ref_pass, c.loopcd.omega,
-        }) catch {
+    // LoopCD and cross-loop KV sharing change what stored KV means: isolate under a fresh SSD root.
+    if (c.loopcd.mode != .off or c.share_global_kv) {
+        cfg_out.cache_ns = (if (c.loopcd.mode != .off and c.share_global_kv)
+            std.fmt.allocPrint(gpa, "kvshare-loopcd-{s}-r{d}-w{d:.4}", .{ @tagName(c.loopcd.mode), c.loopcd.ref_pass, c.loopcd.omega })
+        else if (c.loopcd.mode != .off)
+            std.fmt.allocPrint(gpa, "loopcd-{s}-r{d}-w{d:.4}", .{ @tagName(c.loopcd.mode), c.loopcd.ref_pass, c.loopcd.omega })
+        else
+            gpa.dupe(u8, "kvshare")) catch {
             gpa.free(cfg_out.block_json);
             gpa.destroy(cfg_out);
             return abi.Verdict.refuse(.failed, "inkling2_loop: out of memory");
@@ -621,9 +651,11 @@ pub fn layout(p: *const abi.Parsed, span: ?*const abi.LayerSpan, out: [*]abi.Lay
     const n = @min(c.cacheEntries(), cap);
     for (out[0..n], 0..) |*o, v| {
         const g = c.global[c.visit(@intCast(v)).layer];
+        const src = c.kvSource(@intCast(v));
         o.* = .{
             .kind = if (g) .full else .sliding,
             .nope = true,
+            .kv_source = if (src != v) @intCast(src) else -1,
             .window = if (g) 0 else c.sliding_window,
             .kv_heads = c.num_key_value_heads,
             .k_dim = c.head_dim,
@@ -997,4 +1029,48 @@ test "inkling2 config: LoopCD sizes reference coda caches, namespaces SSD state 
         try testing.expect(!v.isOk() and p.private == null);
         try testing.expect(std.mem.indexOf(u8, v.why.slice(), "loopcd") != null);
     }
+}
+
+test "inkling2 config: share_global_kv shares earlier global core passes with the last pass and isolates SSD state" {
+    const parseWith = struct {
+        fn run(json: []const u8, settings: []const u8, out: *abi.Parsed) abi.Verdict {
+            const mem: fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = json }} };
+            const dir = mem.packDir();
+            return parse(&dir, abi.Str.of(json), abi.Str.of(settings), null, true, out);
+        }
+    }.run;
+
+    var p: abi.Parsed = .{};
+    try testing.expect(parseWith(fixture_config, "{\"share_global_kv\":true}", &p).isOk());
+    defer freeParsed(&p);
+    const c = of(&p);
+    try testing.expect(c.share_global_kv);
+    try testing.expectEqualStrings("kvshare", p.cache.layout_namespace.slice());
+    // Fixture: core layers 2..6 (layer 5 is global), 3 passes => visits 5, 9, 13; visits 5 and 9 read visit 13.
+    try testing.expectEqual(@as(u32, 13), c.kvSource(5));
+    try testing.expectEqual(@as(u32, 13), c.kvSource(9));
+    try testing.expectEqual(@as(u32, 13), c.kvSource(13));
+    // Prelude global (layer 1 -> visit 1), coda global (layer 7 -> visit 15), and sliding visits stay unshared.
+    try testing.expectEqual(@as(u32, 1), c.kvSource(1));
+    try testing.expectEqual(@as(u32, 15), c.kvSource(15));
+    try testing.expectEqual(@as(u32, 2), c.kvSource(2));
+    var lay: [max_visits]abi.LayerCache = undefined;
+    try testing.expectEqual(@as(u32, 16), layout(&p, null, &lay, max_visits));
+    try testing.expectEqual(@as(i16, 13), lay[5].kv_source);
+    try testing.expectEqual(@as(i16, 13), lay[9].kv_source);
+    try testing.expectEqual(@as(i16, -1), lay[13].kv_source);
+    try testing.expectEqual(@as(i16, -1), lay[1].kv_source);
+
+    // Combined with loopcd: distinct namespace, ref coda unshared.
+    var p2: abi.Parsed = .{};
+    try testing.expect(parseWith(fixture_config, "{\"share_global_kv\":true,\"loopcd\":\"logits\"}", &p2).isOk());
+    defer freeParsed(&p2);
+    try testing.expect(std.mem.startsWith(u8, p2.cache.layout_namespace.slice(), "kvshare-loopcd-logits"));
+    try testing.expectEqual(@as(u32, 17), of(&p2).kvSource(17));
+
+    // Invalid type refused by name.
+    var bad_p: abi.Parsed = .{};
+    const v = parseWith(fixture_config, "{\"share_global_kv\":\"yes\"}", &bad_p);
+    try testing.expect(!v.isOk() and bad_p.private == null);
+    try testing.expect(std.mem.indexOf(u8, v.why.slice(), "share_global_kv") != null);
 }

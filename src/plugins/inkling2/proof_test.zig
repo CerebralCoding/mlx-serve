@@ -504,6 +504,10 @@ const Release = struct {
     s: mlx.mlx_stream,
 
     fn open(a: std.mem.Allocator, pack_dir: []const u8) !Release {
+        return openWith(a, pack_dir, "");
+    }
+
+    fn openWith(a: std.mem.Allocator, pack_dir: []const u8, settings: []const u8) !Release {
         const FsPackDir = @import("../../sdk/util/pack_dir.zig").FsPackDir;
         const io = std.Io.Threaded.global_single_threaded.io();
         var fs = try FsPackDir.open(io, pack_dir);
@@ -514,7 +518,7 @@ const Release = struct {
         const loadWeightsOpt = @import("../../sdk/weights/load.zig").loadWeightsOpt;
         var r: Release = .{ .weights = Resident.adopt(try loadWeightsOpt(io, std.heap.c_allocator, pack_dir, .{})), .m = undefined, .s = mlx.mlx_default_gpu_stream_new() };
         const t = &plugin.table;
-        if (!t.parse(&pd, .of(cfg_json), .{}, null, false, &r.parsed).isOk()) return error.ParseRefused;
+        if (!t.parse(&pd, .of(cfg_json), .of(settings), null, false, &r.parsed).isOk()) return error.ParseRefused;
         const src = r.weights.source();
         var why: abi.Verdict = .{};
         const mp = t.load(&.{ .model_dir = .of(pack_dir), .dir = &pd, .parsed = &r.parsed, .stream = .{ .ctx = r.s.ctx }, .weights = &src }, &why) orelse return error.LoadRefused;
@@ -4547,4 +4551,400 @@ test "inkling2 kernels: quantized split read matches dense over strided 4-bit an
             try expectClose(got_no, want_no, 2e-2, "relsplit_nax_q own=null");
         }
     }
+}
+
+// Bar: zero-copy `share_global_kv` leaves shared core visits' KV caches empty while preserving per-visit conv state,
+// and every zero-copy GPU kernel (relattn_nax, relattn, relslots OWN=1 KEY_BIAS=0|1, relcomb GATED=0|1, qkv_merge
+// HAS_SELF=1 at 4/8-bit, and open verify + commitPaths) agrees with its concatenated reference.
+test "inkling2 share_global_kv: zero-copy kernels match reference across prefill, decode, batched, quant, and verify" {
+    const a = testing.allocator;
+    const sdpaSinks = @import("../../sdk/bases/blocks/decoder_attention.zig").sdpaSinks;
+    const KVCache = @import("../../sdk/kv/cache.zig").KVCache;
+    const cache_ops = @import("../../sdk/kv/cache_ops.zig").For(@import("../../sdk/kv/cache_ops.zig").Entry);
+    const kv_quant = @import("../../sdk/blocks/attention/kv_quant.zig");
+
+    // 1. Full tiny looped model: verify shared visits keep 0 KV rows + own conv states on CPU and GPU,
+    // and GPU batched decode matches GPU solo decode.
+    var f_arena = std.heap.ArenaAllocator.init(a);
+    defer f_arena.deinit();
+    const far = f_arena.allocator();
+    const fix = try plugin.conformanceFixture(far);
+
+    {
+        var cpu_pack = try conformance.Loaded.openWith(testing.io, far, plugin.plugin.name, &plugin.table, fix, .{ .settings = "{\"share_global_kv\":true}" });
+        defer cpu_pack.close();
+        const n_entries = cpu_pack.parsed.shell.num_hidden_layers;
+        var cpu_cache = try test_cache.TestCache.init(a, n_entries);
+        defer cpu_cache.deinit();
+        a.free(try step(a, &cpu_pack, &cpu_cache, prompt[0..7], 0, .all_rows));
+        a.free(try step(a, &cpu_pack, &cpu_cache, prompt[7..14], 7, .all_rows));
+        a.free(try step(a, &cpu_pack, &cpu_cache, prompt[14..20], 14, .all_rows));
+        for (0..4) |i| a.free(try step(a, &cpu_pack, &cpu_cache, prompt[20 + i .. 21 + i], 20 + i, .last_row));
+        try testing.expectEqual(@as(u64, 0), cpu_cache.layers[5].rows);
+        try testing.expectEqual(@as(u64, 0), cpu_cache.layers[9].rows);
+        try testing.expectEqual(@as(u64, prompt.len), cpu_cache.layers[13].rows);
+        for (cpu_cache.layers) |l| try testing.expect(l.conv.ctx != null);
+    }
+
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return;
+
+    {
+        var gpu_pack = try conformance.Loaded.openWith(testing.io, far, plugin.plugin.name, &plugin.table, fix, .{ .gpu = true, .settings = "{\"share_global_kv\":true}" });
+        defer gpu_pack.close();
+        const n_entries = gpu_pack.parsed.shell.num_hidden_layers;
+        var gpu_cache = try test_cache.TestCache.init(a, n_entries);
+        defer gpu_cache.deinit();
+        a.free(try step(a, &gpu_pack, &gpu_cache, prompt[0..7], 0, .all_rows));
+        a.free(try step(a, &gpu_pack, &gpu_cache, prompt[7..14], 7, .all_rows));
+        a.free(try step(a, &gpu_pack, &gpu_cache, prompt[14..20], 14, .all_rows));
+        for (0..4) |i| a.free(try step(a, &gpu_pack, &gpu_cache, prompt[20 + i .. 21 + i], 20 + i, .last_row));
+        try testing.expectEqual(@as(u64, 0), gpu_cache.layers[5].rows);
+        try testing.expectEqual(@as(u64, 0), gpu_cache.layers[9].rows);
+        try testing.expectEqual(@as(u64, prompt.len), gpu_cache.layers[13].rows);
+        for (gpu_cache.layers) |l| try testing.expect(l.conv.ctx != null);
+    }
+
+    // 2. Direct release-width kernel parity (HD = 128, H = 24, HKV = 8) for every zero-copy kernel.
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const saved = fx_stream;
+    fx_stream = s;
+    defer fx_stream = saved;
+    const heads: c_int = 24;
+    const kv_heads: c_int = 8;
+    const hd: c_int = 128;
+    const d_rel: c_int = 16;
+    const r_ext: c_int = 64;
+    const dt: ops.Dtype = .bfloat16;
+
+    var cfg: plugin.config.Config = undefined;
+    cfg.num_attention_heads = @intCast(heads);
+    cfg.num_key_value_heads = @intCast(kv_heads);
+    cfg.head_dim = @intCast(hd);
+    cfg.d_rel = @intCast(d_rel);
+    cfg.rel_extent = @intCast(r_ext);
+    cfg.sliding_window = 1024;
+    cfg.log_n_floor = 64;
+    cfg.log_alpha = 0.1;
+
+    // 2a. Two-source prompt prefill (`relattn_nax.metal` on NAX + `relattn.metal` on all GPUs), aligned & unaligned SC.
+    for ([_][2]c_int{ .{ 64, 40 }, .{ 37, 41 } }) |pair| {
+        var g = ops.Graph.init(a, s);
+        defer g.deinit();
+        const sc = pair[0];
+        const rows = pair[1];
+        var L: layers.Layer = undefined;
+        L.global = true;
+        L.rel_proj = try randomRow(&g, a, 1001 + @as(u64, @intCast(sc)), &.{ d_rel, r_ext }, 0.3, dt);
+        L.rel_proj_t = .{};
+
+        const q = try randomRow(&g, a, 1010, &.{ 1, rows, heads, hd }, 0.5, dt);
+        const rel_st = try randomRow(&g, a, 1011, &.{ 1, rows, heads, d_rel }, 0.5, dt);
+        const sinks = try randomRow(&g, a, 1012, &.{ 1, rows, heads }, 1.0, dt);
+        const k_hist = try randomRow(&g, a, 1013, &.{ 1, kv_heads, sc, hd }, 0.5, dt);
+        const v_hist = try randomRow(&g, a, 1014, &.{ 1, kv_heads, sc, hd }, 1.0, dt);
+        const k_own = try randomRow(&g, a, 1015, &.{ 1, kv_heads, rows, hd }, 0.5, dt);
+        const v_own = try randomRow(&g, a, 1016, &.{ 1, kv_heads, rows, hd }, 1.0, dt);
+        const gate = try g.sigmoid(try randomRow(&g, a, 1017, &.{rows * heads * hd}, 2.0, .float32));
+
+        const k_cat = try g.concat(&.{ k_hist, k_own }, 2);
+        const v_cat = try g.concat(&.{ v_hist, v_own }, 2);
+        const ref_raw = try kernels.relativeWith(&g, &L, &cfg, q, rel_st, sinks, k_cat, v_cat, sc, true, null);
+        const ref_gated = try kernels.gated(&g, ref_raw, gate, rows);
+        const got_auto = try kernels.relativeWithOwn(&g, &L, &cfg, q, rel_st, sinks, k_hist, v_hist, .{ k_own, v_own }, sc, true, gate);
+        try expectClose(got_auto, ref_gated, 2e-2, "relattn two-source");
+        if (try kernels.relativeNaxOwn(&g, &L, &cfg, q, rel_st, sinks, k_hist, v_hist, .{ k_own, v_own }, sc)) |nax_out| {
+            try expectClose(nax_out, ref_raw, 2e-2, "relattn_nax two-source");
+        }
+    }
+
+    // 2b. Solo 1-row dense (`relslots OWN=1 KEY_BIAS=1`, raw=true & false) + 8-slot batched (`OWN=1 KEY_BIAS=0`).
+    {
+        var g = ops.Graph.init(a, s);
+        defer g.deinit();
+        const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+        const sc: c_int = 300;
+        const q = try randomRow(&g, a, 2001, &.{ 1, heads, 1, hd }, 0.5, dt);
+        const k_hist = try randomRow(&g, a, 2002, &.{ 1, kv_heads, sc, hd }, 0.5, dt);
+        const v_hist = try randomRow(&g, a, 2003, &.{ 1, kv_heads, sc, hd }, 1.0, dt);
+        const k_own = try randomRow(&g, a, 2004, &.{ 1, kv_heads, 1, hd }, 0.5, dt);
+        const v_own = try randomRow(&g, a, 2005, &.{ 1, kv_heads, 1, hd }, 1.0, dt);
+        const bias = try randomRow(&g, a, 2006, &.{ 1, heads, 1, sc + 1 }, 0.5, dt);
+        const sinks = try randomRow(&g, a, 2007, &.{ 1, 1, heads }, 1.0, dt);
+        const gate = try g.sigmoid(try randomRow(&g, a, 2008, &.{heads * hd}, 2.0, .float32));
+
+        const ref = try sdpaSinks(&g, q, try g.concat(&.{ k_hist, k_own }, 2), try g.concat(&.{ v_hist, v_own }, 2), scale, "array", bias, try g.reshape(sinks, &.{heads}), false);
+        const ref_flat = try g.reshape(ref, &.{ 1, 1, heads * hd });
+        const ref_gated = try kernels.gated(&g, ref, gate, 1);
+
+        // Solo raw=true (ungated, ready for oGated) and raw=false (gated).
+        const q_s = try g.reshape(q, &.{ 1, 1, heads, hd });
+        const b_s = try g.reshape(bias, &.{ 1, 1, heads, sc + 1 });
+        const sk_f = try g.contiguous(try g.astype(sinks, .float32));
+        const got_raw = try kernels.slotsReadOwn(&g, null, q_s, &.{k_hist}, &.{v_hist}, .{ k_own, v_own }, b_s, sk_f, 0, gate, true, true);
+        try expectClose(got_raw, ref_flat, 1.5e-2, "relslots solo own raw");
+        const got_gated = try kernels.slotsReadOwn(&g, null, q_s, &.{k_hist}, &.{v_hist}, .{ k_own, v_own }, b_s, sk_f, 0, gate, true, false);
+        try expectClose(got_gated, ref_gated, 1.5e-2, "relslots solo own gated");
+
+        // 8 batched slots (crosses the 7-slot launch split under OWN=1) vs per-slot reference.
+        const nslot: usize = 8;
+        var bks: [nslot]ops.Array = undefined;
+        var bvs: [nslot]ops.Array = undefined;
+        var k_cat: [nslot]ops.Array = undefined;
+        var v_cat: [nslot]ops.Array = undefined;
+        const bq = try randomRow(&g, a, 2100, &.{ 1, @intCast(nslot), heads, hd }, 0.5, dt);
+        const b_rel = try randomRow(&g, a, 2101, &.{ 1, @intCast(nslot), heads, r_ext }, 0.5, dt);
+        const b_sinks = try randomRow(&g, a, 2102, &.{ 1, @intCast(nslot), heads }, 1.0, dt);
+        const b_own_k = try randomRow(&g, a, 2103, &.{ 1, kv_heads, @intCast(nslot), hd }, 0.5, dt);
+        const b_own_v = try randomRow(&g, a, 2104, &.{ 1, kv_heads, @intCast(nslot), hd }, 1.0, dt);
+        const b_gate = try g.sigmoid(try randomRow(&g, a, 2105, &.{@as(c_int, @intCast(nslot)) * heads * hd}, 2.0, .float32));
+        for (0..nslot) |i| {
+            const len: c_int = @intCast(40 + i * 53);
+            const at: c_int = @intCast(i);
+            bks[i] = try randomRow(&g, a, 2200 + i * 2, &.{ 1, kv_heads, len, hd }, 0.5, dt);
+            bvs[i] = try randomRow(&g, a, 2201 + i * 2, &.{ 1, kv_heads, len, hd }, 1.0, dt);
+            k_cat[i] = try g.concat(&.{ bks[i], try g.sliceAxis(b_own_k, 2, at, at + 1) }, 2);
+            v_cat[i] = try g.concat(&.{ bvs[i], try g.sliceAxis(b_own_v, 2, at, at + 1) }, 2);
+        }
+        const b_ref = try kernels.slotsRead(&g, bq, &k_cat, &v_cat, b_rel, try g.contiguous(try g.astype(b_sinks, .float32)), 0, b_gate);
+        const b_got = try kernels.slotsReadOwn(&g, null, bq, &bks, &bvs, .{ b_own_k, b_own_v }, b_rel, try g.contiguous(try g.astype(b_sinks, .float32)), 0, b_gate, false, false);
+        try expectClose(b_got, b_ref, 1.5e-2, "relslots 8-slot own");
+    }
+
+    // 2c. Solo 1-row quantized KV (`packedReadTail`: qkv_dec_mma + qkv_merge HAS_SELF=1) at 4-bit and 8-bit.
+    for ([_]u8{ 4, 8 }) |bits| {
+        var g = ops.Graph.init(a, s);
+        defer g.deinit();
+        const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+        const sc: c_int = 2100;
+        var kvc = try KVCache.initWithConfig(a, 1, kv_quant.KVQuantConfig{ .scheme = .affine, .bits = bits, .group_size = 64 });
+        defer kvc.deinit();
+        var slot: cache_ops.Slot = .{ .kv = &kvc, .packed_reads = true };
+        const bs: u64 = bits;
+        const raw_k = try randomRow(&g, a, 3000 + bs, &.{ 1, kv_heads, sc, hd }, 0.5, dt);
+        const raw_v = try randomRow(&g, a, 3100 + bs, &.{ 1, kv_heads, sc, hd }, 1.0, dt);
+        var app_v: abi.KvView = .{};
+        try testing.expect(cache_ops.ops.append(slot.handle(), 0, .{ .ctx = raw_k.ctx }, .{ .ctx = raw_v.ctx }, 0, .{ .ctx = s.ctx }, &app_v).isOk());
+        defer cache_ops.ops.release(&app_v);
+        var view: abi.KvView = .{};
+        try testing.expect(cache_ops.ops.view(slot.handle(), 0, .{ .ctx = s.ctx }, &view).isOk());
+        defer cache_ops.ops.release(&view);
+
+        const q = try randomRow(&g, a, 3200 + bs, &.{ 1, heads, 1, hd }, 0.5, dt);
+        const k_own = try randomRow(&g, a, 3300 + bs, &.{ 1, kv_heads, 1, hd }, 0.5, dt);
+        const v_own = try randomRow(&g, a, 3400 + bs, &.{ 1, kv_heads, 1, hd }, 1.0, dt);
+        const bias = try randomRow(&g, a, 3500 + bs, &.{ 1, heads, 1, sc + 1 }, 0.5, dt);
+        const sinks = try randomRow(&g, a, 3600 + bs, &.{heads}, 1.0, dt);
+        const bias_hist = try g.sliceAxis(bias, 3, 0, sc);
+        const bias_self = try g.reshape(try g.sliceAxis(bias, 3, sc, sc + 1), &.{heads});
+
+        const dk: ops.Array = .{ .ctx = view.k.ctx };
+        const dv: ops.Array = .{ .ctx = view.v.ctx };
+        const ref = try sdpaSinks(&g, q, try g.concat(&.{ dk, k_own }, 2), try g.concat(&.{ dv, v_own }, 2), scale, "array", bias, sinks, false);
+        const got = (try layers.packedReadTail(&g, view, q, bias_hist, sinks, k_own, v_own, bias_self, scale)) orelse return error.TestUnexpectedResult;
+        try expectClose(got, ref, 2e-2, "packedReadTail");
+    }
+}
+
+test "inkling2 share_global_kv: real pack zero-copy end-to-end (INKLING2_PACK)" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const dir = std.mem.span(@import("../../env.zig").named("INKLING2_PACK") orelse return error.SkipZigTest);
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rel = try Release.openWith(a, dir, "{\"share_global_kv\":true}");
+    defer rel.close();
+    const n_layers: u32 = rel.parsed.shell.num_hidden_layers;
+    const t = &plugin.table;
+    const KVCache = @import("../../sdk/kv/cache.zig").KVCache;
+    const Entry = @import("../../sdk/kv/cache_ops.zig").Entry;
+    const cache_ops = @import("../../sdk/kv/cache_ops.zig").For(Entry);
+    const kv_quant = @import("../../sdk/blocks/attention/kv_quant.zig");
+    const tok_load = @import("../../sdk/tokenizer/load.zig");
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tok = try tok_load.loadTokenizerAny(io, a, dir);
+    defer tok.deinit();
+
+    const buildHaystack = struct {
+        fn run(al: std.mem.Allocator, total_entries: usize, vals: [5]u32) ![]const u8 {
+            const names = [_][]const u8{ "cobalt", "amber", "crimson", "emerald", "obsidian" };
+            var hs: std.ArrayList(u8) = .empty;
+            try hs.appendSlice(al, "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Read the archive records below carefully.\n");
+            const stride = total_entries / 5;
+            var placed: usize = 0;
+            for (0..total_entries) |j| {
+                if (placed < 5 and j == placed * stride + 10) {
+                    try hs.print(al, "Fact {d}: The {s} vault contains {d} ingots.\n", .{ placed + 1, names[placed], vals[placed] });
+                    placed += 1;
+                }
+                try hs.print(al, "Log entry {d}: Routine atmospheric sensor check nominal; pressure 1013 hPa, humidity 44%, wind calm.\n", .{j});
+            }
+            try hs.appendSlice(al, "\nList the exact ingot count of each of the five vaults (cobalt, amber, crimson, emerald, obsidian) and compute their exact sum.<|end_message|><|message_model|><|content_text|>");
+            return hs.items;
+        }
+    };
+    const hs16k = try buildHaystack.run(a, 580, .{ 37, 58, 24, 41, 63 });
+
+    const Case = struct { name: []const u8, text: []const u8, bits: u8, steps: usize, expect: []const u8 };
+    const cases = [_]Case{
+        .{
+            .name = "math_pipes_bf16",
+            .text = "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>Pipe A fills a tank in 6 hours, Pipe B fills it in 4 hours, and Drain C empties it in 12 hours. Starting from empty, all three are opened together for 2 hours, then Drain C is closed. How many total hours from the start until the tank is full? Give the final answer as a decimal.<|end_message|><|message_model|>",
+            .bits = 0,
+            .steps = 240,
+            .expect = "2.8",
+        },
+        .{
+            .name = "needle_16k_kv4",
+            .text = hs16k,
+            .bits = 4,
+            .steps = 110,
+            .expect = "223",
+        },
+    };
+    const eos_id: u32 = 200006;
+    const cfg = &rel.m.base.weights.body.cfg;
+
+    for (cases) |c| {
+        const pids = try tok.encode(a, c.text);
+        var kvc = if (c.bits > 0)
+            try KVCache.initWithConfig(a, n_layers, kv_quant.KVQuantConfig{ .scheme = .affine, .bits = c.bits, .group_size = 64 })
+        else
+            try KVCache.init(a, n_layers);
+        defer kvc.deinit();
+        const ssm = try a.alloc(Entry, n_layers);
+        @memset(ssm, .{});
+        defer for (ssm) |e| {
+            if (e.conv_state.ctx != null) _ = mlx.mlx_array_free(e.conv_state);
+            if (e.ssm_state.ctx != null) _ = mlx.mlx_array_free(e.ssm_state);
+        };
+        var slot: cache_ops.Slot = .{ .kv = &kvc, .ssm = ssm, .packed_reads = true };
+        var h = [_]abi.Handle{slot.handle()};
+
+        var pos: usize = 0;
+        var first_tok: u32 = 0;
+        while (pos < pids.len) {
+            const take = @min(@as(usize, 2048), pids.len - pos);
+            const is_last = pos + take == pids.len;
+            var out: abi.ForwardOut = .{};
+            try testing.expect(t.forward(rel.m, &.{
+                .mode = .prefill,
+                .logits = if (is_last) .last_row else .none,
+                .rows = @intCast(take),
+                .tokens = .of(pids[pos .. pos + take]),
+                .slots = .of(&[_]u32{0}),
+                .positions = .of(&[_]u32{@intCast(pos)}),
+                .caches = .of(&h),
+                .cache_ops = &cache_ops.ops,
+            }, &out).isOk());
+            if (is_last) first_tok = argmaxOf(try conformance.consumeF32(a, out.logits));
+            pos += take;
+        }
+        var toks = try a.alloc(u32, c.steps);
+        toks[0] = first_tok;
+        var len: usize = 1;
+        for (1..c.steps) |i| {
+            if (toks[i - 1] == eos_id) break;
+            var o2: abi.ForwardOut = .{};
+            try testing.expect(t.forward(rel.m, &.{
+                .mode = .decode,
+                .logits = .last_row,
+                .rows = 1,
+                .tokens = .of(toks[i - 1 .. i]),
+                .slots = .of(&[_]u32{0}),
+                .positions = .of(&[_]u32{@intCast(pids.len + i - 1)}),
+                .caches = .of(&h),
+                .cache_ops = &cache_ops.ops,
+            }, &o2).isOk());
+            toks[i] = argmaxOf(try conformance.consumeF32(a, o2.logits));
+            len = i + 1;
+        }
+        // Assert ZERO KV allocation on shared core global visits (11, 17, 23, 29), full KV on owning visits, conv on all.
+        for (0..n_layers) |v| {
+            try testing.expect(ssm[v].initialized);
+            if (cfg.kvSource(@intCast(v)) != v) {
+                try testing.expect(!kvc.entries[v].initialized);
+                try testing.expect(kvc.entries[v].keys.ctx == null and kvc.entries[v].values.ctx == null);
+            } else {
+                try testing.expect(kvc.entries[v].initialized);
+            }
+        }
+        const txt = try tok.decode(a, toks[0..len], false);
+        const tail_s = if (txt.len > 180) txt.len - 180 else 0;
+        std.debug.print("\n[share_global_kv:{s}] prompt={d} gen={d} tail: {s}\n", .{ c.name, pids.len, len, txt[tail_s..] });
+        try testing.expect(std.mem.indexOf(u8, txt, c.expect) != null);
+    }
+
+    // Speculative draft verify (`attendOpen` + `commitPaths`) under `share_global_kv: true` + `kv4` (`packed_reads = true`).
+    if (t.spec) |sp| if (sp.native_drafter) |nd| if (nd.active.?(rel.m)) {
+        const pids = try tok.encode(a, cases[1].text); // 16K 5-needle prompt
+        var kvc = try KVCache.initWithConfig(a, n_layers, kv_quant.KVQuantConfig{ .scheme = .affine, .bits = 4, .group_size = 64 });
+        defer kvc.deinit();
+        const ssm = try a.alloc(Entry, n_layers);
+        @memset(ssm, .{});
+        defer for (ssm) |e| {
+            if (e.conv_state.ctx != null) _ = mlx.mlx_array_free(e.conv_state);
+            if (e.ssm_state.ctx != null) _ = mlx.mlx_array_free(e.ssm_state);
+        };
+        var slot: cache_ops.Slot = .{ .kv = &kvc, .ssm = ssm, .packed_reads = true };
+        var h = [_]abi.Handle{slot.handle()};
+        var pos: usize = 0;
+        var next_tok: u32 = 0;
+        while (pos < pids.len) {
+            const take = @min(@as(usize, 2048), pids.len - pos);
+            const is_last = pos + take == pids.len;
+            var out: abi.ForwardOut = .{};
+            try testing.expect(t.forward(rel.m, &.{
+                .mode = .prefill,
+                .logits = if (is_last) .last_row else .none,
+                .rows = @intCast(take),
+                .tokens = .of(pids[pos .. pos + take]),
+                .slots = .of(&[_]u32{3}),
+                .positions = .of(&[_]u32{@intCast(pos)}),
+                .caches = .of(&h),
+                .cache_ops = &cache_ops.ops,
+            }, &out).isOk());
+            if (is_last) next_tok = argmaxOf(try conformance.consumeF32(a, out.logits));
+            pos += take;
+        }
+        var gen: std.ArrayList(u32) = .empty;
+        var rounds_run: usize = 0;
+        var total_acc: usize = 0;
+        while (gen.items.len < 110) {
+            if (next_tok == eos_id) break;
+            var out: abi.ForwardOut = .{};
+            try testing.expect(nd.step(rel.m, &.{
+                .mode = .decode,
+                .rows = 1,
+                .tokens = .of(&[_]u32{next_tok}),
+                .slots = .of(&[_]u32{3}),
+                .positions = .of(&[_]u32{@intCast(pos)}),
+                .caches = .of(&h),
+                .cache_ops = &cache_ops.ops,
+                .accept_cap = 7,
+                .stop_ids = .of(&[_]u32{eos_id}),
+            }, &out).isOk());
+            try gen.appendSlice(a, out.round.tokens[0..out.round.n]);
+            total_acc += out.round.accepted;
+            rounds_run += 1;
+            next_tok = out.round.next_token;
+            pos = @intCast(out.round.position);
+            if (std.mem.indexOfScalar(u32, out.round.tokens[0..out.round.n], eos_id) != null) break;
+        }
+        for (0..n_layers) |v| {
+            try testing.expect(ssm[v].initialized);
+            if (cfg.kvSource(@intCast(v)) != v) {
+                try testing.expect(!kvc.entries[v].initialized);
+                try testing.expect(kvc.entries[v].keys.ctx == null and kvc.entries[v].values.ctx == null);
+            } else {
+                try testing.expect(kvc.entries[v].initialized);
+            }
+        }
+        const txt = try tok.decode(a, gen.items, false);
+        const tail_s = if (txt.len > 180) txt.len - 180 else 0;
+        std.debug.print("\n[share_global_kv:needle_16k_kv4_drafted] rounds={d} tokens={d} avg_accept={d:.2} tail: {s}\n", .{
+            rounds_run, gen.items.len, @as(f64, @floatFromInt(total_acc)) / @as(f64, @floatFromInt(@max(rounds_run, 1))), txt[tail_s..],
+        });
+        try testing.expect(std.mem.indexOf(u8, txt, "223") != null);
+    };
 }

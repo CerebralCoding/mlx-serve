@@ -383,6 +383,15 @@ pub fn packedRead(g: *Graph, view: abi.KvView, q: Array, bias: Array, sinks: Arr
     return try g.adopt(out);
 }
 
+/// `packedRead` with one dense uncached self key/value/bias row merged inside `qkv_merge.metal` (zero-copy shared KV).
+pub fn packedReadTail(g: *Graph, view: abi.KvView, q: Array, bias: Array, sinks: Array, k_self: Array, v_self: Array, bias_self: Array, scale: f32) !?Array {
+    var dv = kv.dense(view);
+    if (!view.packed_reads or !kvq.kvAttnFusedEligible(&dv, 1)) return null;
+    const out = try kvq.qkvAttnDecodeBiasedTail(g.s, q, &dv, scale, bias, sinks, .{ .k = k_self, .v = v_self, .bias = bias_self }) orelse return null;
+    kvq.logKvAttnFusedEngaged(&dv, q, 1);
+    return try g.adopt(out);
+}
+
 /// The attention read: appends the visit's k and v, then attends under the relative bias, the sink and the output
 /// gate. Returns the gated rows `[1, S, H * hd]` in the stream's dtype.
 pub fn attend(c: *Ctx, L: *const Layer, w: *const Body, p: *const Pre) !Array {
@@ -398,11 +407,29 @@ pub fn attend(c: *Ctx, L: *const Layer, w: *const Body, p: *const Pre) !Array {
     const perm = [_]c_int{ 0, 2, 1, 3 };
     var q = try g.transpose(p.q, &perm);
 
-    const sv = band.view(span, hd, total, s);
-    var view = try appendKv(c, c.cache(), L.global, cfg, p.k, p.v, if (span > 0) sv.span else 0);
+    const src = cfg.kvSource(c.layer);
+    const shared = src != c.layer;
+    var view: abi.KvView = .{};
     defer kv.release(c, &view);
-    const dv = kv.dense(view);
-    const kv_len = ops.shape(dv.k)[2];
+    var kv_k: Array = p.k;
+    var kv_v: Array = p.v;
+    if (shared) {
+        if (offset > 0) {
+            view = try kv.view(c, c.cache(), src);
+            const dv = kv.dense(view);
+            if (dv.k.ctx != null) {
+                kv_k = try g.concat(&.{ dv.k, p.k }, 2);
+                kv_v = try g.concat(&.{ dv.v, p.v }, 2);
+            }
+        }
+    } else {
+        const sv = band.view(span, hd, total, s);
+        view = try appendKv(c, c.cache(), L.global, cfg, p.k, p.v, if (span > 0) sv.span else 0);
+        const dv = kv.dense(view);
+        kv_k = dv.k;
+        kv_v = dv.v;
+    }
+    const kv_len = ops.shape(kv_k)[2];
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
 
     // The rows' reads `[1, S, H, hd]` (one row's `[1, H, 1, hd]` holds the same order).
@@ -419,8 +446,8 @@ pub fn attend(c: *Ctx, L: *const Layer, w: *const Body, p: *const Pre) !Array {
         }
         const mask = try g.astype(try g.reshape(bias, &.{ 1, heads, 1, kv_len }), dt);
         const sinks = try g.reshape(p.sinks, &.{heads});
-        attn = (try packedRead(g, view, q, mask, sinks, scale)) orelse try sdpaSinks(g, q, dv.k, dv.v, scale, "array", mask, sinks, false);
-    } else attn = try wideRead(g, L, cfg, p, dv.k, dv.v, offset);
+        attn = (if (!shared) try packedRead(g, view, q, mask, sinks, scale) else null) orelse try sdpaSinks(g, q, kv_k, kv_v, scale, "array", mask, sinks, false);
+    } else attn = try wideRead(g, L, cfg, p, kv_k, kv_v, offset);
     const flat = try g.astype(try g.reshape(attn, &.{ 1, s, heads * hd }), .float32);
     return g.astype(try g.mul(flat, p.gate), dt);
 }
