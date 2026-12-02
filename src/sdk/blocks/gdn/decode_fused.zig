@@ -281,17 +281,23 @@ fn getGdnNormGateKernel() !mlx.mlx_fast_metal_kernel {
 
 /// `rms_norm(y) * silu(z)` flattened to [B, S, Hv*Dv]. Null → composed chain.
 pub fn gdnNormGateFused(s: mlx.mlx_stream, y: mlx.mlx_array, z: mlx.mlx_array, z_off: c_int, z_stride: c_int, norm_w: mlx.mlx_array, eps: mlx.mlx_array, swish: bool, hv: c_int, dv: c_int, batch: c_int, seq: c_int) !?mlx.mlx_array {
-    return normGate(s, y, z, z_off, z_stride, norm_w, eps, swish, hv, dv, batch, seq, false, false);
+    return normGate(s, y, z, z_off, z_stride, norm_w, eps, swish, hv, dv, batch, seq, false, false, false);
 }
 
 /// `gdnNormGateFused` with MLX's sigmoid op itself (its table) at any width: the composed chain's bytes (a verify).
 pub fn gdnNormGateChain(s: mlx.mlx_stream, y: mlx.mlx_array, z: mlx.mlx_array, z_off: c_int, z_stride: c_int, norm_w: mlx.mlx_array, eps: mlx.mlx_array, swish: bool, hv: c_int, dv: c_int, batch: c_int, seq: c_int) !?mlx.mlx_array {
-    return normGate(s, y, z, z_off, z_stride, norm_w, eps, swish, hv, dv, batch, seq, false, true);
+    return normGate(s, y, z, z_off, z_stride, norm_w, eps, swish, hv, dv, batch, seq, false, true, false);
 }
 
 /// `gdnNormGateFused` over one slot's prompt rows (`promptRows`), served whatever `gdnPrefillFusedFor` says.
 pub fn gdnNormGatePrompt(s: mlx.mlx_stream, y: mlx.mlx_array, z: mlx.mlx_array, z_off: c_int, z_stride: c_int, norm_w: mlx.mlx_array, eps: mlx.mlx_array, swish: bool, hv: c_int, dv: c_int, seq: c_int) !?mlx.mlx_array {
-    return normGate(s, y, z, z_off, z_stride, norm_w, eps, swish, hv, dv, 1, seq, true, false);
+    return normGate(s, y, z, z_off, z_stride, norm_w, eps, swish, hv, dv, 1, seq, true, false, false);
+}
+
+/// `gdnNormGateFused` for draft-tree verify windows (up to `TREE_MAX_SEQ` rows) using the exact inline sigmoid formula
+/// of single-row decode so tree rows stay bit-identical to serial decode at any width.
+pub fn gdnNormGateTree(s: mlx.mlx_stream, y: mlx.mlx_array, z: mlx.mlx_array, z_off: c_int, z_stride: c_int, norm_w: mlx.mlx_array, eps: mlx.mlx_array, swish: bool, hv: c_int, dv: c_int, seq: c_int) !?mlx.mlx_array {
+    return normGate(s, y, z, z_off, z_stride, norm_w, eps, swish, hv, dv, 1, seq, true, false, true);
 }
 
 fn normGate(
@@ -309,6 +315,7 @@ fn normGate(
     seq: c_int,
     prompt: bool,
     table: bool,
+    force_formula: bool,
 ) !?mlx.mlx_array {
     if (dv != 128 or !mlx.streamIsGpu(s)) return null;
     const prefill = promptRows(prompt, seq, batch) or gdnPrefillFusedFor(seq, batch);
@@ -333,7 +340,7 @@ fn normGate(
         }
         return null;
     }
-    const tab = sigTable(seq, table);
+    const tab = if (force_formula) false else sigTable(seq, table);
     const key = GdnNormGateCfgKey{ .hv = hv, .seq = seq, .batch = batch, .zs = z_stride, .zo = z_off, .swish = swish, .dt = dt, .tab = tab };
     if (gdn_normgate_cfg == null or !std.meta.eql(gdn_normgate_cfg_key, key)) {
         if (gdn_normgate_cfg) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);

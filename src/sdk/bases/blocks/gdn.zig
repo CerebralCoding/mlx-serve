@@ -235,7 +235,8 @@ fn mix(w: *const Gdn.Weights, c: *Ctx, x: Array) !Array {
     }
 
     // Verify rows: the same kernel over S tokens, keeping every row's state for the rollback.
-    if (w.out.rht == null and batch == 1 and seq >= 1 and seq <= gdn_decode.MAX_SEQ and capture and conv != null and ssm != null and geo.kernel == 4 and fused.gdnDecodeRecurEnabled()) fast: {
+    const verify_max: c_int = if (c.tree != null) gdn_decode.TREE_MAX_SEQ else gdn_decode.MAX_SEQ;
+    if (w.out.rht == null and batch == 1 and seq >= 1 and seq <= verify_max and capture and conv != null and ssm != null and geo.kernel == 4 and fused.gdnDecodeRecurEnabled()) fast: {
         const ins = gdnInputs(w, p, conv.?, ssm.?, eps);
         if (c.tree) |t| return treeVerify(w, c, p, ins, ssm.?, t.table);
         if (fused.gdnVerifyFoldEnabled()) fold: {
@@ -396,7 +397,7 @@ fn treeVerify(w: *const Gdn.Weights, c: *Ctx, p: Proj, ins: gdn_decode.Inputs, s
     const z_src = if (joined) |j| j.all else p.z;
     const z_off: c_int = if (joined != null) wd[0] else 0;
     const z_stride = if (joined) |j| ops.shape(j.all)[2] else geo.valueDim();
-    const flat = (try fused.gdnNormGateFused(g.s, r.y, z_src, z_off, z_stride, w.norm_w, c.shared.eps_arr, !geo.sigmoid_gate, geo.hv, geo.dv, 1, c.rows)) orelse return error.SpecTreeUnsupported;
+    const flat = (try fused.gdnNormGateTree(g.s, r.y, z_src, z_off, z_stride, w.norm_w, c.shared.eps_arr, !geo.sigmoid_gate, geo.hv, geo.dv, c.rows)) orelse return error.SpecTreeUnsupported;
     try state.put(c, .state_seq, .{ .ctx = null });
     try state.put(c, .conv_input, r.conv_input);
     try state.put(c, .state_in, ssm);

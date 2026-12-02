@@ -19,8 +19,12 @@ var dflash_copy_logged = false;
 /// A verify forward goes to the GPU every this many layers while the rest
 /// of its graph is built (27B tree rounds: 52.8 -> 50.3 ms).
 pub const VERIFY_PIPELINE_LAYERS: u32 = 4;
-/// Rows of a draft-tree verify: the pending token and up to 15 nodes.
-pub const DFLASH_TREE_W = 16;
+/// Maximum rows a draft-tree verify window can hold (anchor + drafted nodes).
+pub const DFLASH_TREE_W = 64;
+/// Default verify window for DFlash2 trees (anchor + 15 nodes).
+pub const DFLASH2_TREE_W = 16;
+/// Default verify window for UBTree on NAX (anchor + 31 nodes, matching UBTree's serving profile).
+pub const UBTREE_TREE_W = 32;
 /// Context tokens that must back a copied continuation (TensorFold's
 /// "confident" bar: shorter backing lost more rounds than it won at 4k-16k).
 pub const DFLASH_COPY_MATCH = 24;
@@ -47,7 +51,14 @@ pub fn treeNoise(self: *const Generator, allocator: std.mem.Allocator, lat: *con
 /// about what an 8-row one does, so 15 within the lattice's depth;
 /// elsewhere a node per position.
 pub fn dflashTreeNodes(m: u32) usize {
-    return if (transformer_mod.naxAvailable()) DFLASH_TREE_W - 1 else @min(m, DFLASH_TREE_W - 1);
+    return if (transformer_mod.naxAvailable()) DFLASH2_TREE_W - 1 else @min(m, DFLASH2_TREE_W - 1);
+}
+
+pub fn dflashTreeNodesFor(m: u32, sel: ?*const dflash_mod.Selector) usize {
+    if (sel) |s| if (s.isUbtree() and transformer_mod.naxAvailable()) {
+        return @min(@min(UBTREE_TREE_W - 1, s.tree_budget), DFLASH_TREE_W - 1);
+    };
+    return dflashTreeNodes(m);
 }
 
 pub fn dflashTreeRound(
@@ -69,7 +80,7 @@ pub fn dflashTreeRound(
     const MAX_W = DFLASH_TREE_W;
     const tracing = dflashTraceEnabled();
     var ph = io_util.Stopwatch.init(self.timer.io);
-    const max_nodes = dflashTreeNodes(m);
+    const max_nodes = dflashTreeNodesFor(m, if (model.selector) |*sel| sel else null);
     if (!dflash_tree_logged) {
         dflash_tree_logged = true;
         log.info("[dflash] draft trees engaged: up to {d} nodes a round\n", .{max_nodes});
@@ -85,16 +96,26 @@ pub fn dflashTreeRound(
     depth[0] = 0;
     toks[0] = @intCast(t1);
     if (copy.len == 0) {
-        var lat = try dflash_mod.lattice(allocator, &model.selector.?, model.config.selector_top_k, blk_hidden.?, draft_logits.?, t1, s);
+        const sel = &model.selector.?;
+        var lat = try dflash_mod.lattice(allocator, sel, model.config.selector_top_k, blk_hidden.?, draft_logits.?, t1, s);
         defer lat.deinit(allocator);
         // A sampled target's scores carry its own noise at each position's candidates.
         const noise: ?[]f32 = if (serial) try self.treeNoise(allocator, &lat) else null;
         defer if (noise) |nz| allocator.free(nz);
-        var tree = try dflash_mod.bestFirstTree(allocator, &lat, .{
-            .max_nodes = max_nodes,
-            .temperature = if (serial) self.sampling.temperature else 1.0,
-            .noise = noise,
-        });
+        var tree = if (sel.isUbtree())
+            try dflash_mod.prunedTree(allocator, &lat, .{
+                .max_nodes = @min(max_nodes, sel.tree_budget),
+                .supertree_width = sel.supertree_width,
+                .depth_bonus = sel.depth_bonus,
+                .temperature = if (serial) self.sampling.temperature else 1.0,
+                .noise = noise,
+            })
+        else
+            try dflash_mod.bestFirstTree(allocator, &lat, .{
+                .max_nodes = max_nodes,
+                .temperature = if (serial) self.sampling.temperature else 1.0,
+                .noise = noise,
+            });
         defer tree.deinit(allocator);
         for (tree.tokens, tree.parents, tree.depth) |tok, par, d| {
             parents[w] = if (par < 0) 0 else par + 1;

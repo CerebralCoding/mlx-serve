@@ -8,7 +8,7 @@ const SamplingParams = @import("../sampling/params.zig").SamplingParams;
 /// The verify forward's inputs for a draft tree of `parents` (row 0 the root,
 /// -1) at `depth`: the GDN tree table and each row's ancestor path.
 pub fn specTreeFor(parents: []const i32, depth: []const i32, max_depth: i32) transformer_mod.SpecTree {
-    const MAX_W = 16;
+    const MAX_W = 64;
     const w = parents.len;
     const maxd: usize = @intCast(max_depth + 1);
     var path: [MAX_W * MAX_W]i32 = @splat(0);

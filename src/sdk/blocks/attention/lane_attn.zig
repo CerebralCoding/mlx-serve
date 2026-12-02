@@ -382,3 +382,74 @@ test "lane_attn: a tree node equals the one-row step over its own path's keys" {
         }
     }
 }
+
+test "lane_attn: 32- and 64-node trees equal one-row steps over each node's path" {
+    if (!@import("../../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const H: c_int = 24;
+    const HKV: c_int = 4;
+    const D: c_int = 256;
+    const P: c_int = 540; // spans PARTIAL (>512) + TAIL
+    for ([_]c_int{ 32, 64 }) |W| {
+        const wu: usize = @intCast(W);
+        var parents: [64]i32 = undefined;
+        parents[0] = -1;
+        for (1..wu) |r| parents[r] = if (r % 8 == 0) 0 else @intCast(r - 1);
+        var depth: [64]i32 = undefined;
+        var max_depth: c_int = 0;
+        for (0..wu) |r| {
+            depth[r] = if (parents[r] < 0) 0 else depth[@intCast(parents[r])] + 1;
+            max_depth = @max(max_depth, depth[r]);
+        }
+        const maxd: usize = @intCast(max_depth + 1);
+        var path: [64 * 16]i32 = @splat(0);
+        for (0..wu) |r| {
+            var cur: i32 = @intCast(r);
+            var d = depth[r];
+            while (cur >= 0) : (d -= 1) {
+                path[r * maxd + @as(usize, @intCast(d))] = cur;
+                cur = parents[@intCast(cur)];
+            }
+        }
+        const q = try randBf16(&.{ 1, H, W, D }, 21, s);
+        defer _ = mlx.mlx_array_free(q);
+        const k = try randBf16(&.{ 1, HKV, P + W, D }, 22, s);
+        defer _ = mlx.mlx_array_free(k);
+        const v = try randBf16(&.{ 1, HKV, P + W, D }, 23, s);
+        defer _ = mlx.mlx_array_free(v);
+        const tree = Tree{
+            .depth = mlx.mlx_array_new_data(&depth, &[_]c_int{W}, 1, .int32),
+            .path = mlx.mlx_array_new_data(&path, &[_]c_int{ W, @intCast(maxd) }, 2, .int32),
+            .max_depth = max_depth,
+        };
+        defer _ = mlx.mlx_array_free(tree.depth);
+        defer _ = mlx.mlx_array_free(tree.path);
+        var all = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(all);
+        try testing.expect(try sdpa(&all, q, k, v, 1.0 / 16.0, tree, s));
+        for ([_]usize{ 0, 1, 7, 15, wu / 2, wu - 1 }) |r| {
+            const du: usize = @intCast(depth[r]);
+            var idx: [540 + 16]i32 = undefined;
+            const pu: usize = @intCast(P);
+            for (0..pu) |i| idx[i] = @intCast(i);
+            for (0..du + 1) |i| idx[pu + i] = P + path[r * maxd + i];
+            const ia = mlx.mlx_array_new_data(&idx, &[_]c_int{@intCast(pu + du + 1)}, 1, .int32);
+            defer _ = mlx.mlx_array_free(ia);
+            var kr = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(kr);
+            try mlx.check(mlx.mlx_take_axis(&kr, k, ia, 2, s));
+            var vr = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(vr);
+            try mlx.check(mlx.mlx_take_axis(&vr, v, ia, 2, s));
+            const ri: c_int = @intCast(r);
+            const qr = try slice4(q, 2, ri, ri + 1, s);
+            defer _ = mlx.mlx_array_free(qr);
+            var one = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(one);
+            try testing.expect(try sdpa(&one, qr, kr, vr, 1.0 / 16.0, null, s));
+            const want = try slice4(all, 2, ri, ri + 1, s);
+            defer _ = mlx.mlx_array_free(want);
+            try expectSame(one, want, s);
+        }
+    }
+}

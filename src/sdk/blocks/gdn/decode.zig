@@ -235,6 +235,9 @@ pub const Prework = struct { k: mlx.mlx_array = .{ .ctx = null }, v: mlx.mlx_arr
 pub const RecurSeq = struct { y: mlx.mlx_array, conv_state: mlx.mlx_array, ssm_state: mlx.mlx_array, state_seq: mlx.mlx_array };
 
 pub const MAX_SEQ: c_int = 16;
+pub const TREE_MAX_SEQ: c_int = 64;
+/// Register slots `decode_k1tr.metal` holds for live branch ancestors (depth <= 16 preorder never needs more).
+pub const TREE_MAX_KEPT: usize = 16;
 /// The fold keeps a head's y rows in threadgroup memory beside K1S's q/k/v rows; past 8 they pass 32 KB.
 pub const FOLD_MAX_SEQ: c_int = 8;
 var k1s_cache: ?mlx.mlx_fast_metal_kernel = null;
@@ -261,8 +264,8 @@ fn buildSeqConfig(g: Geometry, t_len: c_int, dt: mlx.mlx_dtype, st: mlx.mlx_dtyp
 }
 
 /// The input dtypes the multi-token kernels take: null when outside them.
-fn seqDtypes(g: Geometry, t_len: c_int, in: Inputs) ?CfgKey {
-    if (t_len < 1 or t_len > MAX_SEQ) return null;
+fn seqDtypesMax(g: Geometry, t_len: c_int, max_len: c_int, in: Inputs) ?CfgKey {
+    if (t_len < 1 or t_len > max_len) return null;
     if (g.dk != 128 or g.dv != 128 or @rem(g.hv, g.hk) != 0) return null;
     const dt = mlx.mlx_array_dtype(in.qkv);
     if (dt != .bfloat16 and dt != .float16) return null;
@@ -272,6 +275,10 @@ fn seqDtypes(g: Geometry, t_len: c_int, in: Inputs) ?CfgKey {
     if (st != dt and st != .float32) return null;
     if (!inputsFit(g, t_len, in, false)) return null;
     return .{ .g = g, .dt = dt, .st = st };
+}
+
+fn seqDtypes(g: Geometry, t_len: c_int, in: Inputs) ?CfgKey {
+    return seqDtypesMax(g, t_len, MAX_SEQ, in);
 }
 
 /// K1 over t_len tokens (2..MAX_SEQ) with per-step state capture: y as
@@ -316,7 +323,7 @@ pub const RecurTree = struct { y: mlx.mlx_array, conv_input: mlx.mlx_array, prew
 
 var k1p_cache: ?mlx.mlx_fast_metal_kernel = null;
 var k1tr_cache: ?mlx.mlx_fast_metal_kernel = null;
-var tree_cfgs: [MAX_SEQ + 1]?[2]mlx.mlx_fast_metal_kernel_config = @splat(null);
+var tree_cfgs: [TREE_MAX_SEQ + 1]?[2]mlx.mlx_fast_metal_kernel_config = @splat(null);
 const TreeKey = struct { k: CfgKey, cols: [4]c_int };
 var tree_cfg_key: ?TreeKey = null;
 
@@ -354,7 +361,7 @@ fn buildTreeConfigs(g: Geometry, t_len: c_int, dt: mlx.mlx_dtype, st: mlx.mlx_dt
 /// when in.qkv/a/b are slices of it, is read in place.
 pub fn recurTree(g: Geometry, t_len: c_int, in: Inputs, joined: ?Joined, table: mlx.mlx_array, s: mlx.mlx_stream) !?RecurTree {
     if (!mlx.streamIsGpu(s)) return null;
-    const key = seqDtypes(g, t_len, in) orelse return null;
+    const key = seqDtypesMax(g, t_len, TREE_MAX_SEQ, in) orelse return null;
     if (!sizeIs(table, 6 * t_len)) return null;
     const c = 2 * g.hk * g.dk + g.hv * g.dv;
     var cols = [4]c_int{ c, g.hv, 0, 0 };
@@ -408,15 +415,45 @@ pub fn recurTree(g: Geometry, t_len: c_int, in: Inputs, joined: ?Joined, table: 
 /// `recurTree`'s table for rows with `parents` (-1 = the root): the parents,
 /// each row's four conv-input sources oldest first (< 3 a conv-state row, else
 /// 3 + a window row), resolved on the host once instead of per channel, then
-/// which rows a later node restarts from.
+/// packed `((save_slot + 1) << 8) | (restore_slot + 1)` register slots in
+/// `0..TREE_MAX_KEPT-1` for non-consecutive branch restores.
 pub fn treeTable(parents: []const i32, out: []i32) void {
     const n = parents.len;
+    std.debug.assert(n <= TREE_MAX_SEQ);
     std.debug.assert(out.len == 6 * n);
     @memcpy(out[0..n], parents);
-    @memset(out[5 * n ..], 0);
+
+    var last_restore: [TREE_MAX_SEQ]i32 = @splat(-1);
     for (parents, 0..) |p, t| {
-        if (p >= 0 and p != @as(i32, @intCast(t)) - 1) out[5 * n + @as(usize, @intCast(p))] = 1;
+        if (t > 0 and p >= 0 and p != @as(i32, @intCast(t)) - 1) {
+            last_restore[@intCast(p)] = @intCast(t);
+        }
     }
+    var active_slot: [TREE_MAX_SEQ]i8 = @splat(-1);
+    var used_mask: u16 = 0;
+    for (0..n) |t| {
+        var rslot: i32 = -1;
+        if (t > 0 and parents[t] >= 0 and parents[t] != @as(i32, @intCast(t)) - 1) {
+            const p: usize = @intCast(parents[t]);
+            rslot = active_slot[p];
+            std.debug.assert(rslot >= 0);
+            if (@as(i32, @intCast(t)) == last_restore[p]) {
+                used_mask &= ~(@as(u16, 1) << @intCast(rslot));
+                active_slot[p] = -1;
+            }
+        }
+        var sslot: i32 = -1;
+        if (last_restore[t] >= 0) {
+            const free_mask = ~used_mask;
+            std.debug.assert(free_mask != 0);
+            const slot: u4 = @intCast(@ctz(free_mask));
+            used_mask |= @as(u16, 1) << slot;
+            active_slot[t] = @intCast(slot);
+            sslot = @intCast(slot);
+        }
+        out[5 * n + t] = ((sslot + 1) << 8) | (rslot + 1);
+    }
+
     for (0..n) |t| {
         var depth: i32 = 0;
         var r: i32 = @intCast(t);
@@ -440,10 +477,45 @@ test "treeTable: a chain reads t + tap, a branch reads its own ancestors" {
     var out: [6 * 4]i32 = undefined;
     treeTable(&.{ -1, 0, 1, 2 }, &out);
     for (0..4) |t| for (0..4) |tap| try std.testing.expectEqual(@as(i32, @intCast(t + tap)), out[4 + t * 4 + tap]);
+    // Pure chain never saves or restores any branch slot.
+    for (out[5 * 4 ..]) |pack| try std.testing.expectEqual(@as(i32, 0), pack);
+
     var tree: [6 * 3]i32 = undefined;
     treeTable(&.{ -1, 0, 0 }, &tree);
     // row 2 (depth 1, parent 0): conv rows 1, 2, then window rows 0 and 2.
     try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3, 5 }, tree[3 + 8 .. 3 + 12]);
+    // row 0 saves to slot 0, row 2 restores from slot 0.
+    try std.testing.expectEqual(@as(i32, (1 << 8) | 0), tree[5 * 3 + 0]);
+    try std.testing.expectEqual(@as(i32, 0), tree[5 * 3 + 1]);
+    try std.testing.expectEqual(@as(i32, 1), tree[5 * 3 + 2]);
+
+    // 64-node depth-15 preorder tree: verify slot simulator matches every parent state.
+    var p64: [64]i32 = undefined;
+    p64[0] = -1;
+    // Four 15-deep chains hanging off root 0, plus extra internal branches under node 1..3.
+    var cur: usize = 1;
+    for (0..4) |_| {
+        p64[cur] = 0;
+        cur += 1;
+        for (0..14) |_| {
+            p64[cur] = @intCast(cur - 1);
+            cur += 1;
+        }
+    }
+    while (cur < 64) : (cur += 1) p64[cur] = 0;
+    var tab64: [6 * 64]i32 = undefined;
+    treeTable(&p64, &tab64);
+    var kept_id: [TREE_MAX_KEPT]i32 = @splat(-1);
+    var st_id: i32 = -1;
+    for (0..64) |t| {
+        const pack = tab64[5 * 64 + t];
+        const rslot = (pack & 0xFF) - 1;
+        if (rslot >= 0) st_id = kept_id[@intCast(rslot)];
+        if (t > 0) try std.testing.expectEqual(p64[t], st_id);
+        st_id = @intCast(t);
+        const sslot = (pack >> 8) - 1;
+        if (sslot >= 0) kept_id[@intCast(sslot)] = st_id;
+    }
 }
 
 var k1r_cache: ?mlx.mlx_fast_metal_kernel = null;

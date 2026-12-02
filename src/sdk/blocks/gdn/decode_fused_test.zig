@@ -939,6 +939,112 @@ test "gdn_decode.recurTree: every node of a draft tree equals a chain over its o
     }
 }
 
+test "gdn_decode.recurTree: 32- and 64-node preorder trees match single-path chains bit for bit" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x7EE64);
+    const rnd = prng.random();
+    const dt: mlx.mlx_dtype = .bfloat16;
+    const hk: c_int = 2;
+    const hv: c_int = 8;
+    const c_dim: c_int = hk * 128 * 2 + hv * 128;
+    const g = gdn_decode.Geometry{ .hk = hk, .hv = hv, .dk = 128, .dv = 128 };
+    for ([_]usize{ 32, 64 }) |nodes| {
+        var parents: [64]i32 = undefined;
+        parents[0] = -1;
+        // Preorder branching tree of depth <= 15 (reuses branch register slots past 16).
+        var cur: usize = 1;
+        while (cur < nodes) {
+            const branch_root: i32 = if (cur == 1) 0 else if (cur % 9 == 0) 1 else 0;
+            parents[cur] = branch_root;
+            cur += 1;
+            const len = @min(@as(usize, 6), nodes - cur);
+            for (0..len) |_| {
+                parents[cur] = @intCast(cur - 1);
+                cur += 1;
+            }
+        }
+        const w: c_int = @intCast(nodes);
+        const qkv = try gdnParityRand(rnd, &[_]c_int{ 1, w, c_dim }, 1.0, dt, s);
+        defer _ = mlx.mlx_array_free(qkv);
+        const a = try gdnParityRand(rnd, &[_]c_int{ 1, w, hv }, 16.0, dt, s);
+        defer _ = mlx.mlx_array_free(a);
+        const b = try gdnParityRand(rnd, &[_]c_int{ 1, w, hv }, 16.0, dt, s);
+        defer _ = mlx.mlx_array_free(b);
+        var fixed: [7]mlx.mlx_array = undefined;
+        const fixed_shapes = [_][]const c_int{ &.{ 1, 3, c_dim }, &.{ 1, hv, 128, 128 }, &.{ c_dim, 4, 1 }, &.{hv}, &.{hv}, &.{128}, &.{ 1, w, hv * 128 } };
+        for (&fixed, fixed_shapes, 0..) |*f, sh, i| f.* = try gdnParityRand(rnd, sh, 1.0, if (i == 1) .float32 else dt, s);
+        defer for (fixed) |f| {
+            _ = mlx.mlx_array_free(f);
+        };
+        const q_scale = try scalarOf(1.0 / 128.0, dt, s);
+        defer _ = mlx.mlx_array_free(q_scale);
+        const eps_arr = mlx.mlx_array_new_float(1e-6);
+        defer _ = mlx.mlx_array_free(eps_arr);
+
+        var table: [6 * 64]i32 = undefined;
+        gdn_decode.treeTable(parents[0..nodes], table[0 .. 6 * nodes]);
+        const tab = mlx.mlx_array_new_data(&table, &[_]c_int{6 * w}, 1, .int32);
+        defer _ = mlx.mlx_array_free(tab);
+        const ins = gdn_decode.Inputs{
+            .qkv = qkv,
+            .z = fixed[6],
+            .a = a,
+            .b = b,
+            .conv_state = fixed[0],
+            .ssm_state = fixed[1],
+            .conv_w = fixed[2],
+            .A_log = fixed[3],
+            .dt_bias = fixed[4],
+            .q_scale = q_scale,
+            .k_scale = q_scale,
+            .norm_w = fixed[5],
+            .eps = eps_arr,
+            .signs = .{ .ctx = null },
+        };
+        const tree = (try gdn_decode.recurTree(g, w, ins, null, tab, s)) orelse return error.TreeDeclined;
+        defer inline for (.{ tree.y, tree.conv_input, tree.prework.k, tree.prework.v, tree.prework.gb }) |x| {
+            _ = mlx.mlx_array_free(x);
+        };
+        // Spot-check a representative set of leaves across branches (including late slot-reused nodes).
+        const checks = [_]usize{ 0, 1, 7, 15, nodes / 2, nodes - 2, nodes - 1 };
+        for (checks) |node| {
+            var rev: [16]i32 = undefined;
+            var n_len: usize = 0;
+            var r: i32 = @intCast(node);
+            while (r >= 0) : (r = parents[@intCast(r)]) {
+                rev[n_len] = r;
+                n_len += 1;
+            }
+            var path: [16]i32 = undefined;
+            for (0..n_len) |i| path[i] = rev[n_len - 1 - i];
+            const idx = mlx.mlx_array_new_data(&path, &[_]c_int{@intCast(n_len)}, 1, .int32);
+            defer _ = mlx.mlx_array_free(idx);
+            var rows: [3]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
+            defer for (rows) |rr| {
+                _ = mlx.mlx_array_free(rr);
+            };
+            for ([_]mlx.mlx_array{ qkv, a, b }, &rows) |src, *dst| try mlx.check(mlx.mlx_take_axis(dst, src, idx, 1, s));
+            const n: c_int = @intCast(n_len);
+            var chain_ins = ins;
+            chain_ins.qkv = rows[0];
+            chain_ins.a = rows[1];
+            chain_ins.b = rows[2];
+            const ref = (try gdn_decode.recurSeq(g, n, chain_ins, s)) orelse return error.SeqDeclined;
+            defer inline for (.{ ref.y, ref.conv_state, ref.ssm_state, ref.state_seq }) |x| {
+                _ = mlx.mlx_array_free(x);
+            };
+            var got_row = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(got_row);
+            try mlx.check(mlx.mlx_slice(&got_row, tree.y, &[_]c_int{ 0, @intCast(node), 0, 0 }, 4, &[_]c_int{ 1, @intCast(node + 1), hv, 128 }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+            var want_row = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(want_row);
+            try mlx.check(mlx.mlx_slice(&want_row, ref.y, &[_]c_int{ 0, n - 1, 0, 0 }, 4, &[_]c_int{ 1, n, hv, 128 }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+            try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(want_row, got_row, s));
+        }
+    }
+}
+
 fn gdnDecodeTreeCase(st: mlx.mlx_dtype, nodes: usize) !void {
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x7EE);

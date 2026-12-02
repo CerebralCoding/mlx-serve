@@ -13,7 +13,7 @@ const mlx = @import("../../../mlx/ffi.zig");
 const CK = 128;
 const SPLIT = 4;
 const BLK = 4;
-pub const MAX_ROWS = 16;
+pub const MAX_ROWS = 64;
 
 // K/V are the KV cache's views [1, HKV, L, D]: indexed through their strides,
 // never copied. The window's rows sit at cache rows P .. P + W - 1 (P = L - W);

@@ -293,7 +293,7 @@ pub fn fusedQkNormRope256(
     rd: c_int,
 ) !?[3]mlx.mlx_array {
     if (!qkNormRopeFusedEnabled() or !mlx.streamIsGpu(s)) return null;
-    if (seq < 1 or seq > 32) return null;
+    if (seq < 1 or seq > 64) return null;
     const dt = mlx.mlx_array_dtype(q_in);
     if ((dt != .bfloat16 and dt != .float16) or mlx.mlx_array_dtype(k_in) != dt) return null;
     const normed = q_norm_w.ctx != null;
