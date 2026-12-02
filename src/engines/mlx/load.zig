@@ -490,17 +490,25 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 }
                 log.info("[fwd-ubench] prefilled {d} tokens\n", .{done_pre});
             }
-            // Rows past 16 are a prefill chunk unless `_KV` says a context stands behind them (verify widths up to 32).
+            // Rows past 16 are a prefill chunk unless `_KV` says a context stands behind them (verify widths up to 64).
             const prefill_rows = rows > 16 and kv_pre == 0;
-            ctx.capture_ssm_seq = rows > 1 and rows <= 32 and !prefill_rows and ctx.ssm_entries != null; // verify widths capture, prefill chunks do not
-            // diag decode-fwd-ubench-tree at 16 rows: verify a fixed draft
-            // tree (a 9-row trunk, siblings at depths 1-4, their children), as a round does.
-            const tree_parents = [16]i32{ -1, 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 9, 10, 11 };
-            var tree_depth: [16]i32 = undefined;
-            for (tree_parents, 0..) |p, i| tree_depth[i] = if (p < 0) 0 else tree_depth[@intCast(p)] + 1;
-            const spec_tree = generate_mod.Generator.specTreeFor(&tree_parents, &tree_depth, 8);
+            const tree_ubench = rows >= 2 and rows <= 64 and env.get(.DECODE_FWD_UBENCH_TREE) != null;
+            ctx.capture_ssm_seq = rows > 1 and rows <= 64 and !prefill_rows and ctx.ssm_entries != null; // verify widths capture, prefill chunks do not
+            // diag decode-fwd-ubench-tree: verify a fixed preorder draft tree of `rows` nodes (<= 64).
+            var tree_parents: [64]i32 = undefined;
+            var tree_depth: [64]i32 = undefined;
+            const tw: usize = @min(rows, 64);
+            var tree_max_depth: i32 = 0;
+            tree_parents[0] = -1;
+            tree_depth[0] = 0;
+            for (1..tw) |i| {
+                tree_parents[i] = if (i % 8 == 0) 0 else @intCast(i - 1);
+                tree_depth[i] = tree_depth[@intCast(tree_parents[i])] + 1;
+                tree_max_depth = @max(tree_max_depth, tree_depth[i]);
+            }
+            const spec_tree = generate_mod.Generator.specTreeFor(tree_parents[0..tw], tree_depth[0..tw], tree_max_depth);
             defer spec_tree.deinit();
-            if (rows == 16 and env.get(.DECODE_FWD_UBENCH_TREE) != null) ctx.tree = &spec_tree;
+            if (tree_ubench) ctx.tree = &spec_tree;
             // Prefill widths: every forward starts from an empty cache (else each
             // one attends over the previous ones' rows) and skips the lm_head,
             // which a real intermediate chunk never evaluates.

@@ -1395,7 +1395,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
     var captured: [64]abi.Array = undefined;
     if (ids.len > captured.len) return error.PluginForwardUnsupported;
     @memset(captured[0..ids.len], .{});
-    const mode: abi.Mode = if (capture) .verify else if (rows == 1) .decode else if (ctx.spec_verify) .verify else .prefill;
+    const mode: abi.Mode = if (capture or ctx.tree != null) .verify else if (rows == 1) .decode else if (ctx.spec_verify) .verify else .prefill;
     // The ANE prefill programs (`--ane-prefill`) serve prompt chunks only.
     const offload: ?abi.Offload = if (mode == .prefill and xfm.ane_prefill != null) xfm.aneOffload() else null;
     var ablated: Ablated = .{};
@@ -1420,7 +1420,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         .media_offset = @intCast(ctx.vision_splice_offset),
         .mrope = .{ .ctx = angles.ctx },
         .cache_ops = &cache_ops.ops,
-        .eval_every = evalEvery(&xfm.config, b.positions, rows, base + rows, ctx.cache.config.scheme != .off),
+        .eval_every = if (mode != .prefill) 0 else evalEvery(&xfm.config, b.positions, rows, base + rows, ctx.cache.config.scheme != .off),
         .offload = if (offload) |*o| o else null,
         .tree = if (ctx.tree) |t| .{
             .table = .{ .ctx = t.parents.ctx },
