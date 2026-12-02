@@ -185,6 +185,17 @@ pub fn sidecarQuantBits(io: std.Io, allocator: std.mem.Allocator, dir: []const u
     return if (parsed.value.object.get("quantization") != null) 0 else defaultQuantBits(transformer_mod.verifyQmmNaxAvailable());
 }
 
+/// Extra resident bytes materialized at bind time that do not exist on disk
+/// (UBTree's predecessor and successor bf16 codebooks: `2 * target_vocab * rank * 2`).
+pub fn sidecarExtraResidentBytes(io: std.Io, allocator: std.mem.Allocator, dir: []const u8, target_vocab: u32) u64 {
+    const content = readConfigFile(io, allocator, dir) catch return 0;
+    defer allocator.free(content);
+    var cfg = parseConfigFromJson(allocator, content) catch return 0;
+    defer cfg.deinit(allocator);
+    const ub = cfg.ubtree orelse return 0;
+    return @as(u64, target_vocab) * ub.rank * 4;
+}
+
 /// Read `<dir>/config.json` and answer whether it declares DFlash. Any
 /// read/parse failure is a quiet false — the caller falls through to the
 /// gemma drafter loader, whose own errors are the user-facing ones.
@@ -5372,6 +5383,17 @@ test "ubtree: config parser accepts valid ubtree_config and refuses unsupported 
     try testing.expectEqual(@as(u32, 64), ub.tree_budget);
     try testing.expectEqual(@as(u32, 12), ub.tree_supertree_width);
     try testing.expect(ub.adds_unary_logits);
+
+    // Preflight bills the two materialized bf16 codebooks (2 * vocab * rank * 2).
+    {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buf: [512]u8 = undefined;
+        const dir_path = buf[0..try tmp.dir.realPath(io, &buf)];
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = valid });
+        try testing.expectEqual(@as(u64, 248320) * 256 * 4, sidecarExtraResidentBytes(io, testing.allocator, dir_path, 248320));
+    }
 
     const bad_cases = [_][2][]const u8{
         .{ "\"trained\": true", "\"trained\": false" },
