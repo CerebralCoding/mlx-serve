@@ -23,8 +23,8 @@ pub const VERIFY_PIPELINE_LAYERS: u32 = 4;
 pub const DFLASH_TREE_W = 64;
 /// Default verify window for DFlash2 trees (anchor + 15 nodes).
 pub const DFLASH2_TREE_W = 16;
-/// Default verify window for UBTree on NAX (anchor + 31 nodes, matching UBTree's serving profile).
-pub const UBTREE_TREE_W = 32;
+/// Default verify window for UBTree on NAX (anchor + 15 nodes; stays inside one 16-row `lane_qmm` TMR=1 tile).
+pub const UBTREE_TREE_W = 16;
 /// Context tokens that must back a copied continuation (TensorFold's
 /// "confident" bar: shorter backing lost more rounds than it won at 4k-16k).
 pub const DFLASH_COPY_MATCH = 24;
