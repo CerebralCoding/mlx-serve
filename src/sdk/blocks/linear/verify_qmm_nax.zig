@@ -6,6 +6,7 @@ const env = @import("../../../env.zig");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../util/log.zig");
+const KernelCfgCache = @import("../../../mlx/kernel_cache.zig").KernelCfgCache;
 const verify_qmm = @import("verify_qmm.zig");
 const computeNaxAvailable = @import("../../../mlx/device.zig").computeNaxAvailable;
 const gpuArchitecture = @import("../../../mlx/device.zig").gpuArchitecture;
@@ -85,19 +86,9 @@ pub fn verifyQmmNaxEnabledForM(m: c_int, K: c_int, N: c_int) bool {
 
 pub const VQMM_NAX_HEADER: [:0]const u8 = kernelSource("kernels/linear/vqmm_nax_header.metal");
 
-/// MTPLX's _build_kernel_m16_nax_ktmpl body VERBATIM (nax_verify.py,
-/// Apache-2.0; single-brace form of their f-string). The tensor
-/// extents/strides encode dflash's working matmul2d convention — treat
-/// them as opaque and correct, do not re-derive. Geometry: threadgroup =
-/// 256 threads = 8 simdgroups; each simdgroup owns a K/8 chunk and stages
-/// a dequantized 16x32 B tile in threadgroup memory (each of its 32 lanes
-/// dequants ONE output column's 16 K-values from MLX's packed byte stream per
-/// iteration); matmul2d (16x32x16 multiply_accumulate, execution_simdgroup)
-/// multiplies the row-padded activation tile against it into a cooperative
-/// fp32 accumulator; after the K loop the 8 partial C tiles reduce across
-/// the threadgroup. T/GS/KCONST arrive as template args (MLX name-mangles
-/// template values into the host_name, so one kernel object serves every
-/// specialization — the GDN Dk/Dv precedent).
+/// NAX verify tile (derived from MTPLX's nax_verify.py, Apache-2.0): NSGC (4 for N >= 2048, else 8) simdgroups each
+/// own K/NSGC, staging dequantized BK=32 x BN=32 tiles in unioned smem for matmul2d (BMT x 32 x 32, fp32 accumulate),
+/// reading/writing MREAL rows directly when `x` is >= 4 KB. T/BITS/GS/KCONST/BMT/MREAL/NSGC are template args.
 pub const VQMM_NAX_SOURCE: [:0]const u8 = kernelSource("kernels/linear/vqmm_nax.metal");
 
 var vqmm_nax_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -169,9 +160,11 @@ pub fn naxSliceRows(s: mlx.mlx_stream, y16: mlx.mlx_array, m: c_int, tile: c_int
     return ym;
 }
 
-/// Run the NAX m16 tile: pad the activations to the fixed [16, K] tile
-/// ("weight streaming dominates so padded rows are nearly free" — the
-/// source ledger), grid (256, N/32), slice y back to the caller's M rows.
+const VqmmNaxKey = struct { m_real: c_int, tile: c_int, k: c_int, n: c_int, nsg: c_int, bits: u32, gs: u32, dtype: mlx.mlx_dtype };
+var vqmm_nax_cfgs = KernelCfgCache(VqmmNaxKey, 1, 64){};
+
+/// Run the NAX tile directly over the caller's M rows (no pad/slice when `x` is >= 4 KB so MLX binds it in `device` space),
+/// with BK=32 vectorized loads, unioned B_tile/partial smem, and cached launch configs.
 pub fn runVerifyQmmNax(
     s: mlx.mlx_stream,
     x: mlx.mlx_array,
@@ -191,24 +184,36 @@ pub fn runVerifyQmmNax(
         verify_qmm.vqmm_nax_engaged = true;
         log.info("[vqmm] NAX verify lane engaged at {d}-bit ({s} tile, {d} rows): M={d} K={d} N={d} gs={d}\n", .{ bits, @tagName(verifyQmmTile()), tile, m, K, N, group_size });
     }
-    const x16 = try naxPadRows(s, x, m, tile, K, xd);
-    defer _ = mlx.mlx_array_free(x16);
+    // MLX binds buffers < 4 KB in Metal `constant` address space, incompatible with `device` NAX tensors.
+    const direct_io = m * K * 2 >= 4096;
+    const m_real: c_int = if (direct_io) m else tile;
+    const xin = if (direct_io) x else try naxPadRows(s, x, m, tile, K, xd);
+    defer if (!direct_io) {
+        _ = mlx.mlx_array_free(xin);
+    };
 
+    const nsg: c_int = if (N >= 2048) 4 else 8;
     const N_arr = cachedScalarInt(N);
+    const key = VqmmNaxKey{ .m_real = m_real, .tile = tile, .k = K, .n = N, .nsg = nsg, .bits = bits, .gs = group_size, .dtype = xd };
+    const config = if (vqmm_nax_cfgs.get(key)) |hit| hit[0] else blk: {
+        const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        const y_shape = [_]c_int{ m_real, N };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &y_shape, 2, xd));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32 * nsg, @divExact(N, 32), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32 * nsg, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", xd));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BITS", @intCast(bits)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GS", @intCast(group_size)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KCONST", K));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BMT", tile));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "MREAL", m_real));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NSGC", nsg));
+        vqmm_nax_cfgs.put(key, .{cfg});
+        break :blk cfg;
+    };
 
-    const config = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(config);
-    const y_shape = [_]c_int{ tile, N };
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &y_shape, 2, xd));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 256, @divExact(N, 32), 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 256, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", xd));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(bits)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", @intCast(group_size)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "KCONST", K));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BMT", tile));
-
-    const inputs_arr = [_]mlx.mlx_array{ x16, w, sc, bi, N_arr };
+    const inputs_arr = [_]mlx.mlx_array{ xin, w, sc, bi, N_arr };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
 
@@ -217,13 +222,14 @@ pub fn runVerifyQmmNax(
     defer _ = mlx.mlx_vector_array_free(outputs_vec);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, config, s));
     if (mlx.mlx_vector_array_size(outputs_vec) != 1) return error.MetalKernelBadOutputCount;
-    var y16 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(y16);
-    try mlx.check(mlx.mlx_vector_array_get(&y16, outputs_vec, 0));
+    var y_raw = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(y_raw);
+    try mlx.check(mlx.mlx_vector_array_get(&y_raw, outputs_vec, 0));
 
-    // Drop the pad rows, restore the caller's leading shape with N last.
-    const ym = try naxSliceRows(s, y16, m, tile, N);
-    defer _ = mlx.mlx_array_free(ym);
+    const ym = if (direct_io) y_raw else try naxSliceRows(s, y_raw, m, tile, N);
+    defer if (!direct_io) {
+        _ = mlx.mlx_array_free(ym);
+    };
 
     var out_shape_buf: [8]c_int = undefined;
     const ndim = xsh.len;
@@ -248,5 +254,56 @@ pub var vqmm_nax_probe_override: ?bool = null;
 /// M/K/N dispatch; controller decisions use verifyQmmNaxEnabledForM instead.
 pub fn verifyQmmNaxEnabled() bool {
     return verifyQmmEnabled() and verifyQmmNaxAvailable();
+}
+
+// Bar: `direct_io` with `m < tile` (`MREAL != BMT`) and `N >= 2048` (`NSGC = 4`) matches MLX's `quantized_matmul`
+// within bf16 rounding, exercising `A.slice(k0, 0)` and the 4-SG wide-N path.
+test "vqmm_nax: direct_io partial-tile (MREAL < BMT) and NSG=4 (N >= 2048) match MLX qmm" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable() or !verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const ops = @import("../../../mlx/ops.zig");
+    const a = std.testing.allocator;
+    const s = mlx.gpuStream();
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0x9a16);
+    const rng = prng.random();
+    const M: c_int = 10; // M * K * 2 = 10240 >= 4096 (direct_io) and M < 16 (MREAL != BMT)
+    const K: c_int = 512;
+    const N: c_int = 2048; // >= 2048 -> NSGC = 4
+
+    const x_buf = try a.alloc(f32, @intCast(M * K));
+    defer a.free(x_buf);
+    const w_buf = try a.alloc(f32, @intCast(N * K));
+    defer a.free(w_buf);
+    for (x_buf) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 0.5;
+    for (w_buf) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 0.1;
+
+    const x = try g.astype(try g.fromSlice(f32, x_buf, &.{ 1, M, K }), .bfloat16);
+    const w_dense = try g.astype(try g.fromSlice(f32, w_buf, &.{ N, K }), .bfloat16);
+    var parts = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(parts);
+    try mlx.check(mlx.mlx_quantize(&parts, w_dense, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", .{}, s));
+    var wq = mlx.mlx_array_new();
+    var sc = mlx.mlx_array_new();
+    var bi = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_vector_array_get(&wq, parts, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&sc, parts, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&bi, parts, 2));
+    const wq_g = try g.adopt(wq);
+    const sc_g = try g.adopt(sc);
+    const bi_g = try g.adopt(bi);
+    try ops.evalMany(&.{ x, wq_g, sc_g, bi_g });
+
+    const want = try g.astype(try g.qmm(x, wq_g, sc_g, bi_g, 64, 4), .float32);
+    const got_raw = (try runVerifyQmmNax(s, x, wq_g, sc_g, bi_g, 4, 64, M, 16, K, N, .bfloat16, &.{ 1, M, K })) orelse return error.TestUnexpectedResult;
+    const got = try g.astype(try g.adopt(got_raw), .float32);
+    try ops.evalMany(&.{ want, got });
+
+    const wp = mlx.mlx_array_data_float32(want).?[0..@intCast(M * N)];
+    const gp = mlx.mlx_array_data_float32(got).?[0..@intCast(M * N)];
+    var max_diff: f32 = 0;
+    for (wp, gp) |w, y| max_diff = @max(max_diff, @abs(w - y));
+    try std.testing.expect(max_diff <= 0.15);
 }
 

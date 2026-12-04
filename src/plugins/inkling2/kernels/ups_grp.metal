@@ -60,18 +60,26 @@ if (cnt == 1u) {
     const device T* x0p = X + size_t(r0) * K;
     for (uint k = sub * 16u; k < K; k += 256u) {
         const device vec<T, 4>* xp = (const device vec<T, 4>*)(x0p + k);
-        const float4 v0 = float4(xp[0]), v1 = float4(xp[1]), v2 = float4(xp[2]), v3 = float4(xp[3]);
-        float xr[16] = {
-            v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w,
-            v2.x, v2.y, v2.z, v2.w, v3.x, v3.y, v3.z, v3.w,
-        };
+        const float4 x0 = float4(xp[0]), x1 = float4(xp[1]), x2 = float4(xp[2]), x3 = float4(xp[3]);
         const uint c = k >> 4;
+        half4 wg0, wg1, wg2, wg3, wu0, wu1, wu2, wu3;
+        float sg = 0.0f, su = 0.0f, bg = 0.0f, bu = 0.0f;
         if constexpr (FMT == 3) {
-            ag0 += msv_ink2_affine_chunk<S, BITS, GS>(arow_g, sa_g, ba_g, c, xr);
-            au0 += msv_ink2_affine_chunk<S, BITS, GS>(arow_u, sa_u, ba_u, c, xr);
+            msv_ink2_decode16_affine_v4<S, BITS, GS>(arow_g, sa_g, ba_g, c, wg0, wg1, wg2, wg3, sg, bg);
+            msv_ink2_decode16_affine_v4<S, BITS, GS>(arow_u, sa_u, ba_u, c, wu0, wu1, wu2, wu3, su, bu);
         } else {
-            ag0 += msv_ink2_chunk(FMT, wrow_g, srow_g, c, xr);
-            au0 += msv_ink2_chunk(FMT, wrow_u, srow_u, c, xr);
+            msv_ink2_decode16_v4(FMT, wrow_g, srow_g, c, wg0, wg1, wg2, wg3, sg);
+            msv_ink2_decode16_v4(FMT, wrow_u, srow_u, c, wu0, wu1, wu2, wu3, su);
+        }
+        const float dg = dot(x0, float4(wg0)) + dot(x1, float4(wg1)) + dot(x2, float4(wg2)) + dot(x3, float4(wg3));
+        const float du = dot(x0, float4(wu0)) + dot(x1, float4(wu1)) + dot(x2, float4(wu2)) + dot(x3, float4(wu3));
+        if constexpr (FMT == 3) {
+            const float sx = dot(x0 + x1 + x2 + x3, float4(1.0f));
+            ag0 = fma(dg, sg, fma(bg, sx, ag0));
+            au0 = fma(du, su, fma(bu, sx, au0));
+        } else {
+            ag0 = fma(dg, sg, ag0);
+            au0 = fma(du, su, au0);
         }
     }
     SUM16(ag0); SUM16(au0);
@@ -92,28 +100,26 @@ for (uint k = sub * 16u; k < K; k += 256u) {
     const uint c = k >> 4;
     half4 wg0, wg1, wg2, wg3, wu0, wu1, wu2, wu3;
     float sg = 0.0f, su = 0.0f, bg = 0.0f, bu = 0.0f;
-    if (FMT == 3) {
+    if constexpr (FMT == 3) {
         msv_ink2_decode16_affine_v4<S, BITS, GS>(arow_g, sa_g, ba_g, c, wg0, wg1, wg2, wg3, sg, bg);
         msv_ink2_decode16_affine_v4<S, BITS, GS>(arow_u, sa_u, ba_u, c, wu0, wu1, wu2, wu3, su, bu);
     } else {
         msv_ink2_decode16_v4(FMT, wrow_g, srow_g, c, wg0, wg1, wg2, wg3, sg);
         msv_ink2_decode16_v4(FMT, wrow_u, srow_u, c, wu0, wu1, wu2, wu3, su);
     }
-    const float4 fg0 = float4(wg0), fg1 = float4(wg1), fg2 = float4(wg2), fg3 = float4(wg3);
-    const float4 fu0 = float4(wu0), fu1 = float4(wu1), fu2 = float4(wu2), fu3 = float4(wu3);
 
     #define ACC_UP(ROW_IDX, AG, AU) do { \
         const device vec<T, 4>* xp = (const device vec<T, 4>*)(X + size_t(ROW_IDX) * K + k); \
         const float4 x0 = float4(xp[0]), x1 = float4(xp[1]), x2 = float4(xp[2]), x3 = float4(xp[3]); \
-        const float dg = dot(x0, fg0) + dot(x1, fg1) + dot(x2, fg2) + dot(x3, fg3); \
-        const float du = dot(x0, fu0) + dot(x1, fu1) + dot(x2, fu2) + dot(x3, fu3); \
-        if (FMT == 3) { \
+        const float dg = dot(x0, float4(wg0)) + dot(x1, float4(wg1)) + dot(x2, float4(wg2)) + dot(x3, float4(wg3)); \
+        const float du = dot(x0, float4(wu0)) + dot(x1, float4(wu1)) + dot(x2, float4(wu2)) + dot(x3, float4(wu3)); \
+        if constexpr (FMT == 3) { \
             const float sx = dot(x0 + x1 + x2 + x3, float4(1.0f)); \
-            AG += dg * sg + bg * sx; \
-            AU += du * su + bu * sx; \
+            AG = fma(dg, sg, fma(bg, sx, AG)); \
+            AU = fma(du, su, fma(bu, sx, AU)); \
         } else { \
-            AG += dg * sg; \
-            AU += du * su; \
+            AG = fma(dg, sg, AG); \
+            AU = fma(du, su, AU); \
         } \
     } while (0)
 

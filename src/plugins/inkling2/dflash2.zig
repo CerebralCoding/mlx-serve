@@ -20,6 +20,7 @@ const config = @import("config.zig");
 const bundled = @import("draft.zig");
 const kernels = @import("kernels.zig");
 const device = @import("../../mlx/device.zig");
+const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
 
 const Array = ops.Array;
 const Graph = ops.Graph;
@@ -222,11 +223,11 @@ pub const Drafter = struct {
 
     /// `rows` `[B, r, hidden]` through `head`, `[B, r, out]`: on the tensor unit a quantized head reads at most
     /// `head_rows` rows a call, MLX's few-row kernel (past it the tiled one, at the head's width, cost several times one
-    /// call). Other GPUs keep one call: their few-row kernels' reach is unmeasured.
+    /// call). A `lane_qmm`-tiled head serves up to `lane_qmm.MAX_ROWS` rows in one call.
     fn headLogits(g: *Graph, head: *const Linear, rows: Array) !Array {
         const sh = ops.shape(rows);
         const total = sh[0] * sh[1];
-        if (head.s.ctx == null or total <= head_rows or !device.naxAvailable()) return project(g, head, rows);
+        if (head.s.ctx == null or total <= head_rows or !device.naxAvailable() or (total <= lane_qmm.MAX_ROWS and lane_qmm.isTiled(head.w))) return project(g, head, rows);
         const flat = try g.reshape(rows, &.{ 1, total, sh[2] });
         var parts: [max_lanes * abi_max_round]Array = undefined;
         var n: usize = 0;
@@ -1541,4 +1542,52 @@ test "inkling2 dflash2: GPU draft tree builder builds valid greedy, copy-merged,
             }
         }
     }
+}
+
+// Bar: past `head_rows` on NAX, a `lane_qmm`-tiled head runs in one pass and matches the untiled chunked path
+// within bf16 rounding, with `lane_qmm.isTiled` tracking tile/release lifecycle.
+test "inkling2 dflash2: headLogits single-pass matches chunked on a lane_qmm-tiled head" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable() or !device.naxAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    var g = Graph.init(a, s);
+    defer g.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0x711e);
+    const rng = prng.random();
+    const B: c_int = 3;
+    const R: c_int = 8; // 24 rows > head_rows (16) and <= lane_qmm.MAX_ROWS
+    const K: c_int = 256;
+    const N: c_int = 128;
+
+    const x_buf = try a.alloc(f32, @intCast(B * R * K));
+    defer a.free(x_buf);
+    const w_buf = try a.alloc(f32, @intCast(N * K));
+    defer a.free(w_buf);
+    for (x_buf) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 0.5;
+    for (w_buf) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 0.2;
+
+    const x = try g.astype(try g.fromSlice(f32, x_buf, &.{ B, R, K }), .bfloat16);
+    const w_dense = try g.astype(try g.fromSlice(f32, w_buf, &.{ N, K }), .bfloat16);
+    const head_q = try quantized(&g, &.{ .w = w_dense }, 4);
+    try ops.evalMany(&.{ x, head_q.w, head_q.s, head_q.b });
+
+    try testing.expect(!lane_qmm.isTiled(head_q.w));
+    const want = try host(&g, try Drafter.headLogits(&g, &head_q, x));
+
+    const owner: usize = @intFromPtr(&head_q);
+    defer lane_qmm.release(owner);
+    _ = mlx.mlx_synchronize(s);
+    const tiled_bytes = try lane_qmm.tileInPlace(owner, head_q.w, head_q.s, head_q.b, head_q.bits, head_q.group_size, &.{}, s);
+    try testing.expect(tiled_bytes > 0);
+    try testing.expect(lane_qmm.isTiled(head_q.w));
+
+    const got = try host(&g, try Drafter.headLogits(&g, &head_q, x));
+    try testing.expectEqual(want.len, got.len);
+    var max_diff: f32 = 0;
+    for (want, got) |w, y| max_diff = @max(max_diff, @abs(w - y));
+    try testing.expect(max_diff <= 0.15);
+
+    lane_qmm.release(owner);
+    try testing.expect(!lane_qmm.isTiled(head_q.w));
 }

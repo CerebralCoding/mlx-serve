@@ -17,26 +17,26 @@ const uint row = thread_position_in_grid.y;
 const uint ROWS = QP_shape[1];
 const uint RPS = ROWS / ST_shape[0];
 const uint pos = row % RPS;
-const uint t = thread_position_in_threadgroup.x;
 const uint QD = H * HD;
 const uint C = HKV * HD;
 const uint R = RJ_shape[1];
 const uint SW = ST_shape[2];
 const float qk_thr = PR[0], rel_thr = PR[1], eps = PR[2], tau = PR[3], cs = PR[4];
-threadgroup float buf[HD];
-threadgroup float n2_sh;
+constexpr uint NSG = (HD + 31u) / 32u;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+threadgroup float sg_buf[NSG];
 if (i < QD) {
     const uint at = row * QD + i;
     const float mine = float(QP[at]) * float(QS[i]);
-    buf[t] = mine * mine;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (t == 0) {
-        float s = 0.0f;
-        for (uint j = 0; j < HD; j++) s += buf[j];
-        n2_sh = s;
+    const float sg_s = simd_sum(mine * mine);
+    float n2 = sg_s;
+    if constexpr (NSG > 1u) {
+        if (lane == 0u) sg_buf[sg] = sg_s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        n2 = 0.0f;
+        for (uint g = 0; g < NSG; ++g) n2 += sg_buf[g];
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float n2 = n2_sh;
     const float f = min(qk_thr / (sqrt(n2) + 1e-6f), 1.0f);
     T q = T(mine * f);
     if (tau != 1.0f) q = T(float(q) * tau);
@@ -77,15 +77,14 @@ if (r < 2 * C) {
     }
     if (!DYN) y = float(WT(y));
     const float mine = float(T((y + x) * cs));
-    buf[t] = mine * mine;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (t == 0) {
-        float s = 0.0f;
-        for (uint j = 0; j < HD; j++) s += buf[j];
-        n2_sh = s;
+    const float sg_s = simd_sum(mine * mine);
+    float n2 = sg_s;
+    if constexpr (NSG > 1u) {
+        if (lane == 0u) sg_buf[sg] = sg_s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        n2 = 0.0f;
+        for (uint g = 0; g < NSG; ++g) n2 += sg_buf[g];
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float n2 = n2_sh;
     const uint at = (h * ROWS + row) * HD + c % HD;
     if (is_v) V[at] = T(mine * rsqrt(n2 / float(HD) + eps));
     else K[at] = T(mine * min(qk_thr / (sqrt(n2) + 1e-6f), 1.0f));
@@ -104,6 +103,18 @@ if (!WIDE) {
     }
 }
 const uint rp = row * H * DREL + h * DREL;
+if constexpr (WIDE && DREL == 16 && (HD % 16) == 0) {
+    const uint j = r & 15u;
+    const float v = float(RP[rp + j]) * float(RS[h * DREL + j]);
+    float n2 = v * v;
+    n2 += simd_shuffle_xor(n2, 8);
+    n2 += simd_shuffle_xor(n2, 4);
+    n2 += simd_shuffle_xor(n2, 2);
+    n2 += simd_shuffle_xor(n2, 1);
+    const float f = min(rel_thr / (sqrt(n2) + 1e-6f), 1.0f);
+    REL[rp + j] = T(v * f);
+    return;
+}
 float n2 = 0.0f;
 for (uint j = 0; j < DREL; j++) {
     const float v = float(RP[rp + j]) * float(RS[h * DREL + j]);

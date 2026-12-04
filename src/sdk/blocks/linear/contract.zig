@@ -56,8 +56,8 @@ const msg_launches = blk: {
     for (2..8) |m| out[m - 2] = .{ .name = std.fmt.comptimePrint("mlxserve_vqmm_msg_m{d}", .{m}), .inputs = qmv_inputs, .outputs = &.{"y"}, .source = vq.VQMM_MSG_SOURCES[m - 2], .tg_bytes = 0, .m1 = msg_m1m2[m - 2], .m2 = msg_m1m2[m - 2] };
     break :blk out;
 };
-/// `B_tile[8][16 * 32]` T and `partial[8][BMT * 32]` floats, at the largest tile (24 rows: exactly 32 KiB).
-const nax_launch = metal.Launch{ .name = "mlxserve_vqmm_nax_m16", .inputs = &.{ "x", "w_q", "scales", "biases", "N_size" }, .outputs = &.{"y"}, .source = vqn.VQMM_NAX_SOURCE, .header = vqn.VQMM_NAX_HEADER, .tg_bytes = 8 * 16 * 32 * 2 + 8 * 24 * 32 * 4, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 16 };
+/// Unioned `B_tile[NSG][32 * 32]` T and `partial[NSG][BMT * 32]` floats, at the largest tile (NSG=8, 24 rows: 24 KiB).
+const nax_launch = metal.Launch{ .name = "mlxserve_vqmm_nax_m16", .inputs = &.{ "x", "w_q", "scales", "biases", "N_size" }, .outputs = &.{"y"}, .source = vqn.VQMM_NAX_SOURCE, .header = vqn.VQMM_NAX_HEADER, .tg_bytes = @max(8 * 32 * 32 * 2, 8 * 24 * 32 * 4), .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 16 };
 
 /// One registration: a lane at (bits, group, dtype), M baked where the lane bakes it.
 const Qmm = struct {
@@ -181,13 +181,16 @@ const Qmm = struct {
             },
             .nax => {
                 if (d.n % 32 != 0 or d.k % 256 != 0) return null;
-                g = .{ .grid = .{ 256, @divExact(n, 32), 1 }, .tg = .{ 256, 1, 1 } };
+                const nsg: c_int = if (n >= 2048) 4 else 8;
+                g = .{ .grid = .{ 32 * nsg, @divExact(n, 32), 1 }, .tg = .{ 32 * nsg, 1, 1 } };
                 g.out(&.{ m, n }, self.dt);
                 g.dtype("T", self.dt);
                 g.int("BITS", self.bits);
                 g.int("GS", self.gs);
                 g.int("KCONST", d.k);
                 g.int("BMT", d.m);
+                g.int("MREAL", d.m);
+                g.int("NSGC", nsg);
             },
         }
         return g;
@@ -512,7 +515,8 @@ pub fn register(set: *kc.Set) !void {
         try set.add(Qmm, q, qmmSpec("vqmm msg bf16 (M 6, 6-bit g64)", q, &.{.{ .rows = 512, .n = 0, .k = 2560 }}, null), null);
     }
     // The NAX m16 tile (and the M4 shader tile's 8 and 24 rows): 4-bit at every group, the mixed widths at g64.
-    const nax_served: []const Shape = &.{ .{ .rows = 16, .n = 0, .k = 2560 }, .{ .rows = 8, .n = 0, .k = 5120 } };
+    // rows = 64 gives N = 2048 to exercise the NSG = 4 wide-N path alongside NSG = 8 (N < 2048).
+    const nax_served: []const Shape = &.{ .{ .rows = 16, .n = 0, .k = 2560 }, .{ .rows = 8, .n = 0, .k = 5120 }, .{ .rows = 64, .n = 0, .k = 512 } };
     inline for (.{ .{ 4, 64, 16 }, .{ 4, 32, 16 }, .{ 4, 128, 16 }, .{ 5, 64, 16 }, .{ 6, 64, 16 }, .{ 8, 64, 16 }, .{ 4, 64, 8 }, .{ 4, 64, 24 } }) |c| {
         const q = Qmm.init(a, &nax_launch, .nax, c[0], c[1], c[2]);
         try set.add(Qmm, q, qmmSpec(std.fmt.comptimePrint("vqmm nax bf16 ({d} rows, {d}-bit g{d})", .{ c[2], c[0], c[1] }), q, nax_served, null), null);

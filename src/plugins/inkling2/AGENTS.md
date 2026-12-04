@@ -56,9 +56,9 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
   value still enters P V at weight 0 in its 32-key tile: a NaN there reaches the row.
 - **Reads of at most `small_rows` rows build a mask (`relmask.metal`) and use MLX's attention**, which beats the flash
   kernel (`relattn.metal`, mlx-lm's, MIT: 16 keys at a time on one threadgroup) at a few rows' latency.
-- **2 to `packed_rows` rows (64) read the packed expert banks in place, their picks GROUPED by expert** (`group`: tiles
-  of up to 4 picks for <= 128 picks, 8 past that; `ups_grp`, `downs_grp`, `few_tail`): an expert's bytes are decoded once a tile.
-  One row reads `ups`/`downs`; MLX's gather wins only past 64 rows.
+- **2 to `packed_rows` rows (64) read packed expert banks in place, grouped by expert** (`group`: `BM = 4/8`; `ups_grp`,
+  `downs_grp` with 8-lane `QTR_MODE` on `I % 256 != 0`, `few_tail` 2D `PAR_S` for `s <= 8/16`): an expert's bytes decode
+  once a tile. One row uses `ups`/`downs`; MLX's gather wins past 64 rows.
 - **Non-NAX wide-tile sorted MoE prefill (`moeWide`, `tile_scan.metal` + `moe_wide.metal`)**: serves non-NAX Apple9+
   from `moe_wide_min_rows` (1536, covering 2048/4096 chunks) with fused soft-capped SwiGLU and direct `rmap` reads;
   below 1536 per-expert tiles underfill and stock sorted `gather_qmm` is faster.
@@ -109,8 +109,11 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
 - **A DFlash2 slot's context keys and values are a ring written in place** (`ContextKv.k` `[1, 2 kv, slots, hd]` a layer,
   position p at slot p % slots, slots doubling to `window - 1`) that `dflash_attn` reads for every lane in one launch: a round
   writes its fresh rows only, the old handle freed first so MLX donates it (joined and cut back, a lane copied its window twice).
-- **A draft's head rows on NAX go 16 a call through a quantized head** (`headLogits`): past 16 rows MLX leaves its few-row
-  kernel for a tiled one that, at the head's 200K width, costs more than several 16-row calls.
+- **A draft's head rows on NAX go 16 a call through an untiled quantized head** (`headLogits`): past 16 rows MLX leaves
+  its few-row kernel for a tiled one that costs more at 200K width; a `lane_qmm`-tiled head runs up to `MAX_ROWS` in one call.
+- **`lm_head` and DFlash2 layers tile in place for `lane_qmm` on NAX** (`tileDraftAndHead`, skipped with LoRA; trunk
+  attention stays untiled so prefill keeps stock MLX `qmm_t_nax` and verify uses `vqmm_nax`). On NAX, DFlash2 layers
+  quantize to `dflash2_bits = 4` (`COOP` lanes) while non-NAX, bundled drafter (`draft_bits = 8`), and head stay 8-bit.
 - **The DFlash2 context is the newest `window - 1` (2047) committed positions** (`Spec.keep`): a row attends a ring key
   only within `window` of its index, so past 2040 keys the block's later rows lose the oldest (`dflash_attn`'s `WINDOW`); the
   parity test runs both sides of it. The engine's own sidecar resolver also sees `drafter/` and declines it by name.

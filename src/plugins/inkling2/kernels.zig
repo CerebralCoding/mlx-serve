@@ -1918,7 +1918,6 @@ fn expertsWithConsts(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*c
     const gu_fmt = packedFormat(&L.gate_up, hidden);
     const dn_fmt = packedFormat(&L.down, inter);
     const few = s > 1 and s <= packed_rows and n <= 512 and gu_fmt != null and dn_fmt != null;
-    // `topk_group.metal` cuts tiles of 4 picks.
     const fused_tkg = few and s <= 8 and groupTileWidth(n) == 4 and cfg.num_experts <= 128 and @rem(cfg.num_experts, 32) == 0;
     const route_scale = if (consts != null and consts.?.route_scale.ctx != null) consts.?.route_scale else try g.fromSlice(f32, &.{cfg.route_scale}, &.{1});
     const tkg: ?[5]Array = if (fused_tkg) try topKGroup(g, m.scores, L.router_bias, route_scale, top_k, cfg.num_experts) else null;
@@ -1933,12 +1932,12 @@ fn expertsWithConsts(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*c
 
     if (few) {
         const sel = try g.reshape(picks[0], &.{n});
-        const bm = groupTileWidth(n);
         const grp: [3]Array = if (tkg) |tk| .{ tk[2], tk[3], tk[4] } else try groupPicks(g, sel, cfg.num_experts);
         const max_tiles = ops.shape(grp[0])[0];
         const gu_scale = if (L.gate_up_scale.ctx != null) L.gate_up_scale else caps;
         const gu_scaled: TArg = .{ .int = @intFromBool(L.gate_up_scale.ctx != null) };
         const act_out: [1]Out = .{.{ .shape = &.{ n, 1, inter }, .dtype = dt }};
+        const bm = groupTileWidth(n);
         const half_inter = @divExact(inter, 2);
         const ups_sgs: c_int = if (@rem(half_inter, 4) == 0) 4 else if (@rem(half_inter, 2) == 0) 2 else 1;
         const act = try launchGrid(g, &ups_grp_kernel, &.{ m.x, L.gate_up.w, L.gate_up.s, biasesOf(&L.gate_up), grp[0], grp[1], grp[2], gu_scale, caps }, 1, act_out, .{ 32 * max_tiles, half_inter, 1 }, .{ 32, ups_sgs, 1 }, &.{
@@ -1958,15 +1957,23 @@ fn expertsWithConsts(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*c
         const nslot = ops.shape(st)[0];
         const rps = @divExact(s, nslot);
         const is_open = open != null;
-        const tree_parent: ?Array = if (open) |o| (if (o.tree) |t| t.parent else null) else null;
+        const tree_parent: ?Array = if (open) |o| (if (o.tree) |tr| tr.parent else null) else null;
         const par = tree_parent orelse (if (consts != null and consts.?.zero_i32.ctx != null) consts.?.zero_i32 else try g.zeros(&.{1}, .int32));
         const off = sw - hidden;
-        const total_threads = hidden + if (is_open) nslot * (kt - 1) * sw + s * off else nslot * (kt - 1) * off;
-        const ft = try launch(g, &few_tail_kernel, &.{ dn[0], sel, dn_scale, weights, m.residual, st, L.mlp_conv, conv_scale, kp, vp, m.op, par }, 3, .{
+        const max_par_s: c_int = if (preApple9()) 8 else 16;
+        const par_s = s <= max_par_s and (is_open or rps >= kt - 1);
+        const copy_elems = if (is_open) nslot * (kt - 1) * sw + s * off else nslot * (kt - 1) * off;
+        const d_tgs = @divTrunc(hidden + 31, 32);
+        const tg_elems = 32 * s;
+        const copy_tgs = @divTrunc(copy_elems + tg_elems - 1, tg_elems);
+        const grid_par: [3]c_int = .{ (d_tgs + copy_tgs) * 32, s, 1 };
+        const tg_par: [3]c_int = .{ 32, s, 1 };
+        const total_threads = hidden + copy_elems;
+        const ft = try launchGrid(g, &few_tail_kernel, &.{ dn[0], sel, dn_scale, weights, m.residual, st, L.mlp_conv, conv_scale, kp, vp, m.op, par }, 3, .{
             tail_out[0],
             tail_out[1],
             if (is_open) .{ .shape = &.{ nslot, kt - 1 + rps, sw }, .dtype = .float32 } else .{ .shape = &.{ nslot, kt - 1, sw }, .dtype = .float32 },
-        }, total_threads, 64, &.{
+        }, if (par_s) grid_par else .{ total_threads, 1, 1 }, if (par_s) tg_par else .{ 64, 1, 1 }, &.{
             .{ "T", .{ .dtype = dt } },
             .{ "WT", .{ .dtype = ops.dtype(L.mlp_conv) } },
             .{ "KSEL", .{ .int = top_k } },
@@ -1975,6 +1982,7 @@ fn expertsWithConsts(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*c
             .{ "OPEN", .{ .int = @intFromBool(is_open) } },
             .{ "STATE", .{ .int = @intFromBool(!is_open) } },
             .{ "TREE", .{ .int = @intFromBool(tree_parent != null) } },
+            .{ "PAR_S", .{ .int = @intFromBool(par_s) } },
         });
         if (open) |v| {
             v.window = try v.g.keep(ft[2]);

@@ -25,6 +25,7 @@ const kv = @import("../../sdk/bases/kv.zig");
 const lora_stack = @import("../../sdk/weights/lora.zig");
 const rounds = @import("../../sdk/spec/rounds.zig");
 const sdk_host = @import("../../sdk/host.zig");
+const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
 pub const config = @import("config.zig");
 
 pub const plugin = config.plugin;
@@ -1491,6 +1492,7 @@ pub const Loaded = struct {
     }
 
     fn release(m: *Loaded) void {
+        lane_qmm.release(@intFromPtr(m));
         if (m.tower) |*t| t.deinit();
         if (m.opened) |o| closeOpen(o);
         if (m.drafter) |d| d.deinit();
@@ -2102,7 +2104,8 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     if (drafts_on and c.dflash2 != null) {
         const dc = c.dflash2.?;
         var dir: [std.fs.max_path_bytes]u8 = undefined;
-        const d = try dflash2.Drafter.load(try std.fmt.bufPrint(&dir, "{s}/{s}", .{ ctx.model_dir.slice(), config.dflash2_dir }), dc, c.hidden_size, &head, r.s, draft_bits);
+        const d_bits: u32 = if (device.naxAvailable()) dflash2_bits else draft_bits;
+        const d = try dflash2.Drafter.load(try std.fmt.bufPrint(&dir, "{s}/{s}", .{ ctx.model_dir.slice(), config.dflash2_dir }), dc, c.hidden_size, &head, r.s, d_bits);
         m.drafter2 = d;
         // The mask token's row as the anchor's: through the table, then its norm.
         var g = ops.Graph.init(gpa, r.s);
@@ -2128,6 +2131,9 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     m.split = BufferSplit.of(ctx.host);
     m.host = ctx.host;
     kernels.setHost(ctx.host);
+    if (device.naxAvailable() and mlx.streamIsGpu(r.s) and !m.lora.any()) {
+        try tileDraftAndHead(m, r.s);
+    }
     if (c.loopcd.mode != .off) {
         log.info("[inkling2] loopcd: mode={s} omega={d:.3} ref_pass={d} passes={d} (visits={d} caches={d})\n", .{
             @tagName(c.loopcd.mode), c.loopcd.omega, c.loopcd.ref_pass, c.passes, c.visits(), c.cacheEntries(),
@@ -2137,8 +2143,53 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     return m;
 }
 
-/// The width the DFlash2 draft's projections are held at: its weights are read every round, and drafts are only proposals.
+fn tileLinear(owner: usize, l: *const Linear, widths: []const c_int, s: mlx.mlx_stream) !u64 {
+    if (l.w.ctx == null or l.s.ctx == null or l.b.ctx == null or l.mode != .affine) return 0;
+    return lane_qmm.tileInPlace(owner, l.w, l.s, l.b, l.bits, l.group_size, widths, s);
+}
+
+/// Re-orders Inkling 2's LM head and DFlash2 drafter projections in place for `lane_qmm`
+/// (trunk attention stays untiled so prefill uses stock MLX `qmm_t_nax` and verify uses `vqmm_nax`).
+fn tileDraftAndHead(m: *Loaded, s: mlx.mlx_stream) !void {
+    _ = mlx.mlx_synchronize(s);
+    const owner = @intFromPtr(m);
+    const head_bytes = try tileLinear(owner, &m.base.weights.head.lin, &.{}, s);
+
+    var draft_bytes: u64 = 0;
+    if (m.drafter2) |d| {
+        draft_bytes += try tileLinear(owner, &d.fc, &.{}, s);
+        for (d.layers) |*DL| {
+            if (DL.qkv.w.ctx != null) {
+                draft_bytes += try tileLinear(owner, &DL.qkv, &.{}, s);
+            } else {
+                draft_bytes += try tileLinear(owner, &DL.q, &.{}, s);
+                draft_bytes += try tileLinear(owner, &DL.k, &.{}, s);
+                draft_bytes += try tileLinear(owner, &DL.v, &.{}, s);
+            }
+            if (DL.kv.w.ctx != null) draft_bytes += try tileLinear(owner, &DL.kv, &.{}, s);
+            draft_bytes += try tileLinear(owner, &DL.o, &.{}, s);
+            if (DL.gate_up.w.ctx != null) {
+                draft_bytes += try tileLinear(owner, &DL.gate_up, &.{}, s);
+            } else {
+                draft_bytes += try tileLinear(owner, &DL.gate, &.{}, s);
+                draft_bytes += try tileLinear(owner, &DL.up, &.{}, s);
+            }
+            draft_bytes += try tileLinear(owner, &DL.down, &.{}, s);
+        }
+        if (d.head) |*dh| draft_bytes += try tileLinear(owner, dh, &.{}, s);
+    }
+    if (head_bytes + draft_bytes > 0) {
+        log.info("[lane] inkling2 head/draft tiled in place (head {d:.2} GB, draft {d:.2} GB, no copy)\n", .{
+            @as(f64, @floatFromInt(head_bytes)) / (1 << 30),
+            @as(f64, @floatFromInt(draft_bytes)) / (1 << 30),
+        });
+    }
+}
+
+/// The width the bundled drafter's projections are held at, and DFlash2's (4-bit keeps its 5 layers SLC-resident
+/// and activates 64-col COOP NAX lanes while the shared trunk head stays 8-bit).
 const draft_bits = 8;
+const dflash2_bits = 4;
 
 /// MLX's command-buffer MB split for a one-row forward: an expert launch binds its whole bank, so at the device's split
 /// every bank launch commits and the step's encode stalls on MLX's cap of in-flight buffers.
