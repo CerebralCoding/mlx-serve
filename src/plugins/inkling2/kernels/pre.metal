@@ -115,7 +115,7 @@ for (uint r = 0; r < R2; r++) ss[r] = fold2[r] / float(D);
 if constexpr (ONE_TG) {
     for (uint i = t, k = 0; i < D; i += TG, k++) {
         const uint src = k * R2;
-        NORMED[ro + i] = float(HIN[ro + i]) * hs;
+        if constexpr (BOUND) NORMED[ro + i] = float(HIN[ro + i]) * hs;
         if (MSG) {
             for (uint j = 0; j < 3; j++) {
                 const uint c = min(j, QC - 1);
@@ -133,7 +133,7 @@ if constexpr (ONE_TG) {
         }
     }
 } else {
-    NORMED[ro + e] = float(HIN[ro + e]) * hs;
+    if constexpr (BOUND) NORMED[ro + e] = float(HIN[ro + e]) * hs;
     if (MSG) {
         for (uint j = 0; j < 3; j++) {
             const uint c = min(j, QC - 1);
