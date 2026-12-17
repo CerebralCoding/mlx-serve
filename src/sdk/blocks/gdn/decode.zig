@@ -404,11 +404,14 @@ pub const Prework = struct { k: mlx.mlx_array = .{ .ctx = null }, v: mlx.mlx_arr
 
 pub const RecurSeq = struct { y: mlx.mlx_array, conv_state: mlx.mlx_array, ssm_state: mlx.mlx_array, state_seq: mlx.mlx_array };
 
-pub const MAX_SEQ: c_int = 16;
+pub const MAX_SEQ: c_int = 32;
+/// `k1s` keeps TL * 1544 bytes in threadgroup memory (24.7 KiB at 16; > 32 KiB past 20), so `recurSeq` caps at 16
+/// while `recurTree` (`k1p`/`k1tr`, 0 threadgroup bytes) serves up to `MAX_SEQ` (32).
+pub const SEQ_MAX_SEQ: c_int = 16;
 /// The fold keeps a head's y rows in threadgroup memory beside K1S's q/k/v rows; past 8 they pass 32 KB.
 pub const FOLD_MAX_SEQ: c_int = 8;
 var k1s_cache: ?mlx.mlx_fast_metal_kernel = null;
-var seq_cfgs: [MAX_SEQ + 1]?mlx.mlx_fast_metal_kernel_config = @splat(null);
+var seq_cfgs: [SEQ_MAX_SEQ + 1]?mlx.mlx_fast_metal_kernel_config = @splat(null);
 var seq_cfg_key: ?CfgKey = null;
 
 fn buildSeqConfig(g: Geometry, t_len: c_int, dt: mlx.mlx_dtype, st: mlx.mlx_dtype) !mlx.mlx_fast_metal_kernel_config {
@@ -448,7 +451,7 @@ fn seqDtypes(g: Geometry, t_len: c_int, in: Inputs) ?CfgKey {
 /// [1,T,Hv,Dv], the next conv state, the final state and state_seq
 /// ([T,1,Hv,Dv,Dk], row T-1 unwritten). Null outside the kernel's geometry.
 pub fn recurSeq(g: Geometry, t_len: c_int, in: Inputs, s: mlx.mlx_stream) !?RecurSeq {
-    if (!mlx.streamIsGpu(s)) return null;
+    if (!mlx.streamIsGpu(s) or t_len > SEQ_MAX_SEQ) return null;
     const key = seqDtypes(g, t_len, in) orelse return null;
     if (k1s_cache == null) k1s_cache = try makeKernel("msv_gdn_decode_recur_seq", &.{ "qkv", "a_in", "b_in", "conv_state", "state_in", "conv_w", "A_log", "dt_bias", "q_scale", "k_scale" }, &.{ "y", "conv_out", "state_out", "state_seq" }, K1S_SOURCE, HEADER);
     if (seq_cfg_key == null or !std.meta.eql(seq_cfg_key.?, key)) {
@@ -912,5 +915,150 @@ test "recurFold: bit-identical to recur + gdnNormGateFused for separate and join
         try std.testing.expectEqual(@as(f32, 0), try maxDiff(j_out.gated, ref_gated, s));
         try std.testing.expectEqual(@as(f32, 0), try maxDiff(j_out.conv_state, ref.conv_state, s));
         try std.testing.expectEqual(@as(f32, 0), try maxDiff(j_out.ssm_state, ref.ssm_state, s));
+    }
+}
+
+test "recurTree + replay: W=32 branching tree is bit-identical to serial recur along every branch" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const rand = @import("../attention/attn256.zig").attn256RandBf16;
+    const maxDiff = @import("../attention/attn256.zig").attn256MaxDiff;
+
+    var prng = std.Random.DefaultPrng.init(0x9d47_3200);
+    const rnd = prng.random();
+    const g = Geometry{ .hk = 16, .hv = 32, .dk = 128, .dv = 128 };
+    const c_dim: c_int = 2 * g.hk * g.dk + g.hv * g.dv;
+    const W: usize = 32;
+
+    // Preorder W=32 tree with primary spine 0..17, side branch 0 -> 18..24, and nested branch 2 -> 25..31.
+    var parents: [W]i32 = undefined;
+    parents[0] = -1;
+    for (1..18) |i| parents[i] = @intCast(i - 1);
+    parents[18] = 0;
+    for (19..25) |i| parents[i] = @intCast(i - 1);
+    parents[25] = 2;
+    for (26..W) |i| parents[i] = @intCast(i - 1);
+
+    var table_buf: [6 * W]i32 = undefined;
+    treeTable(&parents, &table_buf);
+    const table = mlx.mlx_array_new_data(&table_buf, &[_]c_int{6 * W}, 1, .int32);
+    defer _ = mlx.mlx_array_free(table);
+
+    const qkv = try rand(rnd, &.{ 1, W, c_dim }, s);
+    defer _ = mlx.mlx_array_free(qkv);
+    const a = try rand(rnd, &.{ 1, W, g.hv }, s);
+    defer _ = mlx.mlx_array_free(a);
+    const b = try rand(rnd, &.{ 1, W, g.hv }, s);
+    defer _ = mlx.mlx_array_free(b);
+    const conv_state = try rand(rnd, &.{ 1, 3, c_dim }, s);
+    defer _ = mlx.mlx_array_free(conv_state);
+    const ss_b = try rand(rnd, &.{ 1, g.hv, g.dv, g.dk }, s);
+    defer _ = mlx.mlx_array_free(ss_b);
+    var ssm_state = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ssm_state);
+    try mlx.check(mlx.mlx_astype(&ssm_state, ss_b, .float32, s));
+    const conv_w = try rand(rnd, &.{ c_dim, 4, 1 }, s);
+    defer _ = mlx.mlx_array_free(conv_w);
+    const A_log = try rand(rnd, &.{g.hv}, s);
+    defer _ = mlx.mlx_array_free(A_log);
+    const dt_bias = try rand(rnd, &.{g.hv}, s);
+    defer _ = mlx.mlx_array_free(dt_bias);
+    const qs_f = mlx.mlx_array_new_float(1.0 / 128.0);
+    defer _ = mlx.mlx_array_free(qs_f);
+    var q_scale = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_scale);
+    try mlx.check(mlx.mlx_astype(&q_scale, qs_f, .bfloat16, s));
+    const ks_f = mlx.mlx_array_new_float(1.0 / @sqrt(@as(f32, 128.0)));
+    defer _ = mlx.mlx_array_free(ks_f);
+    var k_scale = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k_scale);
+    try mlx.check(mlx.mlx_astype(&k_scale, ks_f, .bfloat16, s));
+
+    const ins = Inputs{
+        .qkv = qkv,
+        .z = .{ .ctx = null },
+        .a = a,
+        .b = b,
+        .conv_state = conv_state,
+        .ssm_state = ssm_state,
+        .conv_w = conv_w,
+        .A_log = A_log,
+        .dt_bias = dt_bias,
+        .q_scale = q_scale,
+        .k_scale = k_scale,
+        .norm_w = .{ .ctx = null },
+        .eps = .{ .ctx = null },
+        .signs = .{ .ctx = null },
+    };
+    // recurSeq must decline past SEQ_MAX_SEQ (16), while recurTree serves W=32.
+    try std.testing.expect((try recurSeq(g, W, ins, s)) == null);
+    const rt = (try recurTree(g, W, ins, null, table, s)) orelse return error.RecurTreeDeclined;
+    defer {
+        _ = mlx.mlx_array_free(rt.y);
+        _ = mlx.mlx_array_free(rt.conv_input);
+        _ = mlx.mlx_array_free(rt.prework.k);
+        _ = mlx.mlx_array_free(rt.prework.v);
+        _ = mlx.mlx_array_free(rt.prework.gb);
+    }
+
+    // Check three representative leaf paths (primary spine end 17, side branch 24, nested branch 31).
+    for ([_]usize{ 17, 24, 31 }) |leaf| {
+        var path_rev: [W]i32 = undefined;
+        var plen: usize = 0;
+        var cur: i32 = @intCast(leaf);
+        while (cur >= 0) : (cur = parents[@intCast(cur)]) {
+            path_rev[plen] = cur;
+            plen += 1;
+        }
+        var path: [W]i32 = undefined;
+        for (0..plen) |i| path[i] = path_rev[plen - 1 - i];
+
+        var cs = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cs);
+        try mlx.check(mlx.mlx_array_set(&cs, conv_state));
+        var st = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(st);
+        try mlx.check(mlx.mlx_array_set(&st, ssm_state));
+
+        for (path[0..plen]) |row| {
+            var qkv_r = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(qkv_r);
+            try mlx.check(mlx.mlx_slice(&qkv_r, qkv, &[_]c_int{ 0, row, 0 }, 3, &[_]c_int{ 1, row + 1, c_dim }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+            var a_r = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(a_r);
+            try mlx.check(mlx.mlx_slice(&a_r, a, &[_]c_int{ 0, row, 0 }, 3, &[_]c_int{ 1, row + 1, g.hv }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+            var b_r = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(b_r);
+            try mlx.check(mlx.mlx_slice(&b_r, b, &[_]c_int{ 0, row, 0 }, 3, &[_]c_int{ 1, row + 1, g.hv }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+            var step_in = ins;
+            step_in.qkv = qkv_r;
+            step_in.a = a_r;
+            step_in.b = b_r;
+            step_in.conv_state = cs;
+            step_in.ssm_state = st;
+            const sr = (try recur(g, step_in, s)) orelse return error.RecurDeclined;
+            defer _ = mlx.mlx_array_free(sr.y);
+            var tree_y = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(tree_y);
+            try mlx.check(mlx.mlx_slice(&tree_y, rt.y, &[_]c_int{ 0, row, 0, 0 }, 4, &[_]c_int{ 1, row + 1, g.hv, g.dv }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+            try std.testing.expectEqual(@as(f32, 0), try maxDiff(tree_y, sr.y, s));
+            _ = mlx.mlx_array_free(cs);
+            cs = sr.conv_state;
+            _ = mlx.mlx_array_free(st);
+            st = sr.ssm_state;
+        }
+
+        // Verify replay() reproduces final ssm_state and conv_state bit-identically.
+        const acc: i32 = @intCast(plen - 1);
+        var conv_rows: [3]i32 = undefined;
+        for (0..3) |i| {
+            const dd: i32 = acc - 2 + @as(i32, @intCast(i));
+            conv_rows[i] = if (dd < 0) dd + 3 else 3 + path[@intCast(dd)];
+        }
+        const rep = (try replay(g, ssm_state, rt.prework, path[0..plen], rt.conv_input, conv_rows, s)) orelse return error.ReplayDeclined;
+        defer _ = mlx.mlx_array_free(rep.ssm_state);
+        defer _ = mlx.mlx_array_free(rep.conv_state);
+        try std.testing.expectEqual(@as(f32, 0), try maxDiff(rep.ssm_state, st, s));
+        try std.testing.expectEqual(@as(f32, 0), try maxDiff(rep.conv_state, cs, s));
     }
 }

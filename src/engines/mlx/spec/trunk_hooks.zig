@@ -1,5 +1,5 @@
 //! engines/mlx/spec/trunk_hooks.
-//! Owns lmHeadForDraft, tileLaneWeights, specTreeSupported, lmHeadRowsForDraft.
+//! Owns lmHeadForDraft, tileLaneWeights, specTreeSupported, solospecTreeSupported, lmHeadRowsForDraft.
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
@@ -86,6 +86,15 @@ pub fn specTreeSupported(self: *const Transformer) bool {
     return self.config.rowExactDecode() and forward and self.rht == null and gdnDecodeRecurEnabled() and mlx.metalKernelsAvailable();
 }
 
+/// SoloSpec verify-tree eligibility: any plugin that declares `Caps.spec_tree` can verify draft
+/// trees without requiring `rowExactDecode()` (DFlash's tile-lane exactness gate); GDN hybrids
+/// additionally require the Metal tree-recurrence kernels.
+pub fn solospecTreeSupported(self: *const Transformer) bool {
+    const pb = self.config.plugin orelse return false;
+    if (self.plugin == null or !pb.parsed.caps.spec_tree or self.rht != null or !mlx.metalKernelsAvailable()) return false;
+    return self.ssm_entries == null or gdnDecodeRecurEnabled();
+}
+
 /// The quantized head's first `rows` vocab rows only (a draft vocabulary).
 pub fn lmHeadRowsForDraft(self: *const Transformer, x: mlx.mlx_array, rows: c_int) !mlx.mlx_array {
     if (self.lm_head_s.ctx == null) return self.lmHeadProject(x);
@@ -111,4 +120,26 @@ test "specTreeSupported follows the backend that runs the tree kernels" {
     xfm.rht = null;
     try std.testing.expect(xfm.config.rowExactDecode());
     try std.testing.expectEqual(gdnDecodeRecurEnabled() and mlx.metalKernelsAvailable(), xfm.specTreeSupported());
+}
+
+test "solospecTreeSupported honors Caps.spec_tree without requiring rowExactDecode" {
+    const plugin_config = @import("../plugin/config.zig");
+    var binding: plugin_config.Binding = .{ .table = undefined };
+    binding.parsed.caps.spec_tree = true;
+
+    var xfm: Transformer = undefined;
+    xfm.config = .{ .model_type = "gemma4", .row_exact_covered = false, .dflash_bound = false, .plugin = &binding };
+    xfm.plugin = @ptrFromInt(0x1000);
+    xfm.rht = null;
+    xfm.ssm_entries = null;
+    try std.testing.expect(!xfm.config.rowExactDecode());
+    try std.testing.expectEqual(mlx.metalKernelsAvailable(), solospecTreeSupported(&xfm));
+
+    // Hybrid trunk with SSM entries additionally gates on gdnDecodeRecurEnabled().
+    xfm.ssm_entries = &.{};
+    try std.testing.expectEqual(gdnDecodeRecurEnabled() and mlx.metalKernelsAvailable(), solospecTreeSupported(&xfm));
+
+    // Without Caps.spec_tree, declines.
+    binding.parsed.caps.spec_tree = false;
+    try std.testing.expect(!solospecTreeSupported(&xfm));
 }

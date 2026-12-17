@@ -492,7 +492,10 @@ pub const DraftTree = struct {
 };
 
 /// Best-first expansion of a conditional score table `scores [d, k+1, k]` (log-probabilities)
-/// into a verify tree of at most `1 + max_nodes` rows (root 0 = `root_id`).
+/// into a verify tree of at most `1 + max_nodes` rows (root 0 = `root_id`), emitted in
+/// depth-first preorder so the highest-scoring primary spine sits at contiguous rows `0, 1, 2, ...`
+/// (avoiding `compactRows` on primary-branch accepts) while keeping each node's highest-scoring
+/// child at the lowest index among its children (`collectCarryRows` invariant).
 pub fn bestFirstTree(
     draft_ids: []const i32,
     scores: []const f32,
@@ -503,17 +506,27 @@ pub fn bestFirstTree(
 ) DraftTree {
     const ns = k + 1;
     const cap_nodes: usize = @min(max_nodes, DFLASH_TREE_W - 1);
-    var out: DraftTree = .{
-        .w = 1,
-        .parents = undefined,
-        .depth = undefined,
-        .toks = undefined,
-        .max_depth = 0,
-    };
-    out.parents[0] = -1;
-    out.depth[0] = 0;
-    out.toks[0] = @intCast(root_id);
-    if (d == 0 or k == 0 or cap_nodes == 0) return out;
+    var raw_w: usize = 1;
+    var raw_parents: [DFLASH_TREE_W]i32 = undefined;
+    var raw_depth: [DFLASH_TREE_W]i32 = undefined;
+    var raw_toks: [DFLASH_TREE_W]i32 = undefined;
+    var max_depth: i32 = 0;
+    raw_parents[0] = -1;
+    raw_depth[0] = 0;
+    raw_toks[0] = @intCast(root_id);
+    if (d == 0 or k == 0 or cap_nodes == 0) {
+        var out: DraftTree = .{
+            .w = 1,
+            .parents = undefined,
+            .depth = undefined,
+            .toks = undefined,
+            .max_depth = 0,
+        };
+        out.parents[0] = -1;
+        out.depth[0] = 0;
+        out.toks[0] = @intCast(root_id);
+        return out;
+    }
 
     const Frontier = struct {
         parent_node: i32,
@@ -568,7 +581,7 @@ pub fn bestFirstTree(
 
     initFrontier(&frontier, &f_len, 0, 0, k, 0.0, scores, k, ns);
 
-    while (out.w < 1 + cap_nodes) {
+    while (raw_w < 1 + cap_nodes) {
         var best_fi: ?usize = null;
         var best_score: f64 = -std.math.inf(f64);
         for (frontier[0..f_len], 0..) |*fr, fi| {
@@ -586,18 +599,74 @@ pub fn bestFirstTree(
         const c = fr.order[fr.next_idx];
         fr.next_idx += 1;
 
-        const node_idx: i32 = @intCast(out.w);
+        const node_idx: i32 = @intCast(raw_w);
         const node_depth: i32 = @intCast(fr.row + 1);
-        out.parents[out.w] = fr.parent_node;
-        out.depth[out.w] = node_depth;
-        out.toks[out.w] = draft_ids[fr.row * k + c];
-        out.max_depth = @max(out.max_depth, node_depth);
-        out.w += 1;
+        raw_parents[raw_w] = fr.parent_node;
+        raw_depth[raw_w] = node_depth;
+        raw_toks[raw_w] = draft_ids[fr.row * k + c];
+        max_depth = @max(max_depth, node_depth);
+        raw_w += 1;
 
         if (fr.row + 1 < d) {
             initFrontier(&frontier, &f_len, node_idx, fr.row + 1, c, best_score, scores, k, ns);
         }
     }
+
+    // Reorder the expanded tree into depth-first preorder, preserving each parent's child order
+    // (best-first expanded children in strictly descending score order).
+    var first_child: [DFLASH_TREE_W]i8 = @splat(-1);
+    var last_child: [DFLASH_TREE_W]i8 = @splat(-1);
+    var next_sibling: [DFLASH_TREE_W]i8 = @splat(-1);
+    for (1..raw_w) |i| {
+        const p: usize = @intCast(raw_parents[i]);
+        const child: i8 = @intCast(i);
+        if (first_child[p] < 0) {
+            first_child[p] = child;
+            last_child[p] = child;
+        } else {
+            next_sibling[@intCast(last_child[p])] = child;
+            last_child[p] = child;
+        }
+    }
+
+    var out: DraftTree = .{
+        .w = 0,
+        .parents = undefined,
+        .depth = undefined,
+        .toks = undefined,
+        .max_depth = max_depth,
+    };
+    const StackItem = struct { raw: u8, new_parent: i32 };
+    var stack: [DFLASH_TREE_W]StackItem = undefined;
+    var sp: usize = 0;
+    stack[sp] = .{ .raw = 0, .new_parent = -1 };
+    sp += 1;
+
+    var kids: [DFLASH_TREE_W]u8 = undefined;
+    while (sp > 0) {
+        sp -= 1;
+        const item = stack[sp];
+        const new_idx: usize = out.w;
+        out.parents[new_idx] = item.new_parent;
+        out.depth[new_idx] = raw_depth[item.raw];
+        out.toks[new_idx] = raw_toks[item.raw];
+        out.w += 1;
+
+        var nk: usize = 0;
+        var ch = first_child[item.raw];
+        while (ch >= 0) : (ch = next_sibling[@intCast(ch)]) {
+            kids[nk] = @intCast(ch);
+            nk += 1;
+        }
+        // Push children in reverse so the highest-scoring (first) child pops first.
+        var ci = nk;
+        while (ci > 0) {
+            ci -= 1;
+            stack[sp] = .{ .raw = kids[ci], .new_parent = @intCast(new_idx) };
+            sp += 1;
+        }
+    }
+    std.debug.assert(out.w == raw_w);
     return out;
 }
 
@@ -1036,4 +1105,76 @@ test "solospec litetree: applyGumbelHedge keeps valid log-probs and moves scores
     applyGumbelHedge(&hedged, &ids, 2, 2, 12345, 7, 0.5);
     try testing.expect(!std.mem.eql(f32, &base, &hedged));
     for (hedged) |v| try testing.expect(std.math.isFinite(v) and v <= 1e-5);
+}
+
+test "solospec litetree: bestFirstTree preorder puts primary spine at 0..depth and preserves collectCarryRows" {
+    const collectCarryRows = @import("round.zig").collectCarryRows;
+    // Construct a tree where best-first expands a sibling at depth 1 (tok 20, -0.7) BEFORE
+    // deepening the primary spine (tok 10 -> 30 -> 50 at cum -0.5, -0.8, -0.9), and also expands
+    // tok 20 -> 40 at cum -1.1.
+    // Raw best-first order: 0(99), 1(10, p=0), 2(20, p=0), 3(30, p=1), 4(50, p=3), 5(40, p=2).
+    // Preorder must lay out primary spine contiguously at 0,1,2,3 and secondary branch at 4,5.
+    const d: usize = 3;
+    const k: usize = 2;
+    const ns: usize = 3;
+    const ids = [_]i32{
+        10, 20, // row 0
+        30, 40, // row 1
+        50, 60, // row 2
+    };
+    var scores: [d * ns * k]f32 = @splat(-10.0);
+    // row 0 from root (slot 2): tok 10 (-0.5), tok 20 (-0.7)
+    scores[(0 * ns + 2) * k + 0] = -0.5;
+    scores[(0 * ns + 2) * k + 1] = -0.7;
+    // row 1 from slot 0 (tok 10): tok 30 (-0.3 -> cum -0.8)
+    scores[(1 * ns + 0) * k + 0] = -0.3;
+    // row 1 from slot 1 (tok 20): tok 40 (-0.4 -> cum -1.1)
+    scores[(1 * ns + 1) * k + 1] = -0.4;
+    // row 2 from slot 0 (tok 30): tok 50 (-0.1 -> cum -0.9)
+    scores[(2 * ns + 0) * k + 0] = -0.1;
+
+    const tree = bestFirstTree(&ids, &scores, d, k, 99, 5);
+    try testing.expectEqual(@as(usize, 6), tree.w);
+    try testing.expectEqual(@as(i32, 3), tree.max_depth);
+    // Primary branch 99 -> 10 -> 30 -> 50 sits at rows 0, 1, 2, 3 (no compactRows needed).
+    try testing.expectEqualSlices(i32, &.{ -1, 0, 1, 2, 0, 4 }, tree.parents[0..tree.w]);
+    try testing.expectEqualSlices(i32, &.{ 0, 1, 2, 3, 1, 2 }, tree.depth[0..tree.w]);
+    try testing.expectEqualSlices(i32, &.{ 99, 10, 30, 50, 20, 40 }, tree.toks[0..tree.w]);
+
+    // collectCarryRows from root 0 follows the primary spine [1, 2, 3], and from row 4 follows [5].
+    var carry: [8]usize = undefined;
+    const n0 = collectCarryRows(tree.parents[0..tree.w], 0, &carry);
+    try testing.expectEqualSlices(usize, &.{ 1, 2, 3 }, carry[0..n0]);
+    const n4 = collectCarryRows(tree.parents[0..tree.w], 4, &carry);
+    try testing.expectEqualSlices(usize, &.{5}, carry[0..n4]);
+}
+
+test "solospec litetree: bestFirstTree builds valid W=32 preorder tree" {
+    const d31: usize = 31;
+    const k4: usize = 4;
+    const ns5: usize = k4 + 1;
+    var ids: [d31 * k4]i32 = undefined;
+    for (0..d31 * k4) |i| ids[i] = @intCast(200 + i);
+    var sc: [d31 * ns5 * k4]f32 = undefined;
+    for (0..d31) |row| {
+        for (0..ns5) |sl| {
+            for (0..k4) |c| {
+                // Strong primary path with occasional competitive branches at early depths.
+                sc[(row * ns5 + sl) * k4 + c] = if (c == 0) -0.05 else -0.25 - 0.5 * @as(f32, @floatFromInt(c));
+            }
+        }
+    }
+    const t = bestFirstTree(&ids, &sc, d31, k4, 7, DFLASH_TREE_W - 1);
+    try testing.expectEqual(@as(usize, DFLASH_TREE_W), t.w);
+    try testing.expectEqual(@as(i32, -1), t.parents[0]);
+    try testing.expectEqual(@as(i32, 0), t.depth[0]);
+    // Every node is topological (parent < self) and depth = depth[parent] + 1.
+    for (1..t.w) |i| {
+        try testing.expect(t.parents[i] >= 0 and t.parents[i] < @as(i32, @intCast(i)));
+        try testing.expectEqual(t.depth[@intCast(t.parents[i])] + 1, t.depth[i]);
+    }
+    // Primary branch from root 0 sits at contiguous rows 0, 1, 2, ... up to the first branch fork.
+    var r: usize = 1;
+    while (r < t.w and t.parents[r] == @as(i32, @intCast(r - 1))) : (r += 1) {}
+    try testing.expect(r >= 10);
 }

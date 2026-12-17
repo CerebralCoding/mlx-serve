@@ -1045,7 +1045,7 @@ const RowPart = struct {
 
     pub fn geometry(self: *const RowPart, shape: Shape) ?metal.Geometry {
         const g = self.win.g;
-        if (shape.n < 1 or shape.n > 16 or shape.k < shape.n or g * ROW_SPLIT * 32 > 1024) return null;
+        if (shape.n < 1 or shape.n > row_attn.MAX_ROWS or shape.k < shape.n or g * ROW_SPLIT * 32 > 1024) return null;
         const slots = cInt(shape.rows * g * shape.n * nch(shape));
         var geo = metal.Geometry{ .grid = .{ cInt(32 * g * ROW_SPLIT), cInt(nch(shape)), cInt(shape.rows * shape.n) }, .tg = .{ cInt(32 * g * ROW_SPLIT), 1, 1 } };
         geo.out(&.{slots}, .float32);
@@ -1206,7 +1206,7 @@ const RowMerge = struct {
     }
 
     pub fn geometry(_: *const RowMerge, shape: Shape) ?metal.Geometry {
-        if (shape.n < 1 or shape.n > 16 or shape.k < 1) return null;
+        if (shape.n < 1 or shape.n > row_attn.MAX_ROWS or shape.k < 1) return null;
         var g = metal.Geometry{ .grid = .{ 32, cInt(shape.rows), cInt(shape.n) }, .tg = .{ 32, 1, 1 } };
         g.out(&.{ 1, cInt(shape.rows), cInt(shape.n), WD }, .bfloat16);
         g.int("D", WD);
@@ -1392,7 +1392,7 @@ const Lane = struct {
     }
 
     fn dimsAt(self: *const Lane, shape: Shape) ?LaneDims {
-        if (shape.n < 1 or shape.n > 16 or shape.k < shape.n or self.win.g > 16) return null;
+        if (shape.n < 1 or shape.n > lane_attn.MAX_ROWS or shape.k < shape.n or self.win.g > 16) return null;
         var w = self.win;
         w.hkv = shape.rows;
         w.w = shape.n;
@@ -1734,25 +1734,25 @@ fn winSpec(comptime name: []const u8, out: spec.Elem, served: []const Shape, ck:
 
 const row_part6 = rowPartLaunch(6);
 const row_part4 = rowPartLaunch(4);
-const lane_part6 = lanePartLaunch(6);
-const lane_part4 = lanePartLaunch(4);
+const lane_part6 = lanePartLaunch(12);
+const lane_part4 = lanePartLaunch(8);
 
-/// qwen3_5's full layers (27B: 24 q / 4 kv heads, G 6; 9B and down: G 4) under a bound DFlash drafter: windows of 1
-/// to 16 rows, chains or draft trees; lane_attn on the M5's tensor units, row_attn elsewhere.
+/// qwen3_5's full layers (27B: 24 q / 4 kv heads, G 6; 9B and down: G 4) under a bound DFlash/SoloSpec drafter:
+/// windows of 1 to 32 rows, chains or draft trees; lane_attn on the M5's tensor units, row_attn elsewhere.
 const row_registrations = .{
-    .{ "msv_row_attn_partial (G 6, chain)", &row_part6, 6, false, qk(&.{ .{ 1, 1, 300 }, .{ 1, 5, 700 }, .{ 1, 16, 520 } }) },
-    .{ "msv_row_attn_partial (G 6, tree)", &row_part6, 6, true, qk(&.{ .{ 1, 8, 400 }, .{ 1, 16, 300 } }) },
-    .{ "msv_row_attn_partial (G 4, chain)", &row_part4, 4, false, qk(&.{.{ 1, 8, 600 }}) },
+    .{ "msv_row_attn_partial (G 6, chain)", &row_part6, 6, false, qk(&.{ .{ 1, 1, 300 }, .{ 1, 5, 700 }, .{ 1, 16, 520 }, .{ 1, 32, 520 } }) },
+    .{ "msv_row_attn_partial (G 6, tree)", &row_part6, 6, true, qk(&.{ .{ 1, 8, 400 }, .{ 1, 16, 300 }, .{ 1, 32, 400 } }) },
+    .{ "msv_row_attn_partial (G 4, chain)", &row_part4, 4, false, qk(&.{ .{ 1, 8, 600 }, .{ 1, 32, 600 } }) },
 };
 
 const lane_registrations = .{
-    .{ "msv_lane_attn_partial (G 6)", &lane_part6, LaneKind.partial, 6, false, qk(&.{ .{ 1, 1, 600 }, .{ 1, 8, 1100 }, .{ 1, 16, 700 } }) },
-    .{ "msv_lane_attn_partial (G 4)", &lane_part4, LaneKind.partial, 4, false, qk(&.{.{ 1, 8, 600 }}) },
-    .{ "msv_lane_attn_tail (G 6, chain)", &lane_tail_launch, LaneKind.tail, 6, false, qk(&.{ .{ 1, 1, 300 }, .{ 1, 8, 600 }, .{ 1, 16, 1100 } }) },
-    .{ "msv_lane_attn_tail (G 4, chain)", &lane_tail_launch, LaneKind.tail, 4, false, qk(&.{.{ 1, 8, 700 }}) },
-    .{ "msv_lane_attn_tail (G 6, tree)", &lane_tail_launch, LaneKind.tail, 6, true, qk(&.{ .{ 1, 8, 700 }, .{ 1, 16, 400 } }) },
-    .{ "msv_lane_attn_merge (G 6)", &lane_merge_launch, LaneKind.merge, 6, false, qk(&.{ .{ 1, 8, 1100 }, .{ 1, 1, 600 }, .{ 1, 16, 700 } }) },
-    .{ "msv_lane_attn_merge (G 4)", &lane_merge_launch, LaneKind.merge, 4, false, qk(&.{.{ 1, 8, 600 }}) },
+    .{ "msv_lane_attn_partial (G 6)", &lane_part6, LaneKind.partial, 6, false, qk(&.{ .{ 1, 1, 600 }, .{ 1, 8, 1100 }, .{ 1, 16, 700 }, .{ 1, 32, 700 } }) },
+    .{ "msv_lane_attn_partial (G 4)", &lane_part4, LaneKind.partial, 4, false, qk(&.{ .{ 1, 8, 600 }, .{ 1, 32, 600 } }) },
+    .{ "msv_lane_attn_tail (G 6, chain)", &lane_tail_launch, LaneKind.tail, 6, false, qk(&.{ .{ 1, 1, 300 }, .{ 1, 8, 600 }, .{ 1, 16, 1100 }, .{ 1, 32, 1100 } }) },
+    .{ "msv_lane_attn_tail (G 4, chain)", &lane_tail_launch, LaneKind.tail, 4, false, qk(&.{ .{ 1, 8, 700 }, .{ 1, 32, 700 } }) },
+    .{ "msv_lane_attn_tail (G 6, tree)", &lane_tail_launch, LaneKind.tail, 6, true, qk(&.{ .{ 1, 8, 700 }, .{ 1, 16, 400 }, .{ 1, 32, 400 } }) },
+    .{ "msv_lane_attn_merge (G 6)", &lane_merge_launch, LaneKind.merge, 6, false, qk(&.{ .{ 1, 8, 1100 }, .{ 1, 1, 600 }, .{ 1, 16, 700 }, .{ 1, 32, 700 } }) },
+    .{ "msv_lane_attn_merge (G 4)", &lane_merge_launch, LaneKind.merge, 4, false, qk(&.{ .{ 1, 8, 600 }, .{ 1, 32, 600 } }) },
 };
 
 // ── packed-KV attention (kv-quant 4 / 8): decode, verify widths, the matmul2d page kernel ──
@@ -3326,7 +3326,7 @@ pub fn register(set: *kc.Set) !void {
     inline for (gate_registrations) |r| try set.add(Gate, .init(a, r[3], r[1]), gateSpec(r[0], r[1], r[2]), null);
     inline for (a256_registrations) |r| try set.add(A256, .init(a, r[3], r[1]), a256Spec(r[0], r[1], r[2]), null);
     inline for (row_registrations) |r| try set.add(RowPart, .init(a, r[1], r[2], r[3]), winSpec(r[0], .f32, r[4], ROW_CK), null);
-    try set.add(RowMerge, .init(a, &row_merge_launch), winSpec("msv_row_attn_merge", .bf16, qk(&.{ .{ 6, 1, 3 }, .{ 24, 8, 6 }, .{ 6, 16, 5 } }), 0), null);
+    try set.add(RowMerge, .init(a, &row_merge_launch), winSpec("msv_row_attn_merge", .bf16, qk(&.{ .{ 6, 1, 3 }, .{ 24, 8, 6 }, .{ 6, 16, 5 }, .{ 6, 32, 5 } }), 0), null);
     inline for (qkv_registrations) |r| try set.add(Qkv, .init(a, r[3], r[1]), qkvSpec(r[0], r[1], r[2]), null);
     inline for (nax_registrations) |r| try set.add(NaxAttn, .init(a, r[3], r[1]), naxSpec(r[0], r[1], r[2]), null);
     inline for (lane_registrations) |r| {

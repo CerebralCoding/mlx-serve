@@ -10,6 +10,7 @@ const plugin_driver = @import("../../plugin/driver.zig");
 const Generator = @import("../../generate/generator.zig").Generator;
 const DrafterStepResult = @import("../drafter.zig").DrafterStepResult;
 const dflash_tree = @import("../dflash_tree.zig");
+const trunk_hooks = @import("../trunk_hooks.zig");
 const verify_mod = @import("../verify.zig");
 const isEosId = @import("../../../../sdk/request/stops.zig").isEosId;
 const config_mod = @import("config.zig");
@@ -88,11 +89,11 @@ pub fn buildDraftEmbeds(
         ids_buf[0] = @intCast(pending);
         for (1..block_size) |i| ids_buf[i] = @intCast(mask_id);
         const ids = try g.fromSlice(i32, ids_buf[0..block_size], &.{ 1, @intCast(block_size) });
-        const emb = try g.adopt(try xfm.rawEmbedding(ids));
+        const emb = try g.adopt(try xfm.embedding(ids));
         return g.escape(if (mlx.mlx_array_dtype(emb) == act) emb else try g.astype(emb, act));
     }
 
-    // Pack [pending, carry_ids (clen * ck), mask_id] into ONE rawEmbedding lookup.
+    // Pack [pending, carry_ids (clen * ck), mask_id] into ONE embedding lookup (applying emb_scale when present).
     const total_ids: usize = 1 + clen * ck + (if (n_mask > 0) @as(usize, 1) else 0);
     var flat_ids: [1 + MAX_CARRY_ROWS * MAX_CARRY_K + 1]i32 = undefined;
     flat_ids[0] = @intCast(pending);
@@ -102,7 +103,7 @@ pub fn buildDraftEmbeds(
     if (n_mask > 0) flat_ids[1 + clen * ck] = @intCast(mask_id);
 
     const ids_arr = try g.fromSlice(i32, flat_ids[0..total_ids], &.{ 1, @intCast(total_ids) });
-    const all_emb = try g.adopt(try xfm.rawEmbedding(ids_arr)); // [1, total_ids, H]
+    const all_emb = try g.adopt(try xfm.embedding(ids_arr)); // [1, total_ids, H]
     const h_dim = mlx.getShape(all_emb)[2];
 
     const row0 = try g.sliceAxis(all_emb, 1, 0, 1); // [1, 1, H]
@@ -139,6 +140,7 @@ fn extractTopK(
     mask_id: u32,
     suppress_mask: ?Array,
     want_probs: bool,
+    extra_eval: ?Array,
     out_ids: []i32, // [rows * k]
     out_vals: []f32, // [rows * k]
     s: mlx.mlx_stream,
@@ -180,6 +182,7 @@ fn extractTopK(
     defer _ = mlx.mlx_vector_array_free(vec);
     try mlx.check(mlx.mlx_vector_array_append_value(vec, top_idx_c));
     try mlx.check(mlx.mlx_vector_array_append_value(vec, top_out));
+    if (extra_eval) |ex| if (ex.ctx != null) try mlx.check(mlx.mlx_vector_array_append_value(vec, ex));
     try mlx.check(mlx.mlx_eval(vec));
 
     const idx_ptr = mlx.mlx_array_data_int32(top_idx_c) orelse return error.MlxError;
@@ -247,7 +250,7 @@ pub fn updateCarryFromVerify(
     defer allocator.free(tmp_ids);
     const tmp_w = try allocator.alloc(f32, n_carry * ck);
     defer allocator.free(tmp_w);
-    try extractTopK(allocator, gathered, n_carry, ck, mask_id, null, true, tmp_ids, tmp_w, s);
+    try extractTopK(allocator, gathered, n_carry, ck, mask_id, null, true, null, tmp_ids, tmp_w, s);
 
     carry.carry_len = n_carry;
     carry.carry_k = ck;
@@ -284,7 +287,7 @@ pub fn nextSoloSpec(self: *Generator, allocator: std.mem.Allocator) !?DrafterSte
     const serial = self.sampling.keyed and self.sampling.temperature > 0.01 and self.sampling.seed != null;
     const stochastic_unkeyed = self.sampling.temperature > 0.01 and self.sampling.top_k != 1 and !serial;
     // Last token, unsupported tree backend, or unkeyed sampling falls back cleanly to one-token decode.
-    if (self.spec_disabled_runtime or remaining <= 1 or !xfm.specTreeSupported() or stochastic_unkeyed) {
+    if (self.spec_disabled_runtime or remaining <= 1 or !trunk_hooks.solospecTreeSupported(xfm) or stochastic_unkeyed) {
         const tok = (try self.next(allocator)) orelse return null;
         const out = try allocator.alloc(u32, 1);
         out[0] = tok;
@@ -297,7 +300,7 @@ pub fn nextSoloSpec(self: *Generator, allocator: std.mem.Allocator) !?DrafterSte
     );
     const d: usize = block_size - 1;
     const k: usize = if (model.litetree) |*lt| lt.cfg.k else @min(@as(usize, 16), xfm.config.vocab_size);
-    const max_nodes: usize = @min(dflash_tree.dflashTreeNodes(@intCast(d)), remaining - 1);
+    const max_nodes: usize = @min(dflash_tree.solospecTreeNodes(d), remaining - 1);
 
     if (!solospec_engaged_logged) {
         solospec_engaged_logged = true;
@@ -376,7 +379,19 @@ pub fn nextSoloSpec(self: *Generator, allocator: std.mem.Allocator) !?DrafterSte
         const dl_sh = mlx.getShape(draft_logits); // [1, block_size, V]
         const slice_d = try g.sliceAxis(draft_logits, 1, 1, @intCast(block_size));
         const dl_2d = try g.reshape(slice_d, &.{ @intCast(d), dl_sh[2] });
-        try extractTopK(allocator, dl_2d, d, k, model.mask_token_id, self.sampling.suppress_mask, false, draft_ids, draft_lp, s);
+        try extractTopK(
+            allocator,
+            dl_2d,
+            d,
+            k,
+            model.mask_token_id,
+            self.sampling.suppress_mask,
+            false,
+            if (model.litetree != null and draft_hidden.ctx != null) draft_hidden else null,
+            draft_ids,
+            draft_lp,
+            s,
+        );
     }
 
     // 6. Score tree branches via LiteTree (+ Gumbel hedge when sampled) and build best-first tree.
@@ -511,4 +526,58 @@ test "solospec round: updateCarryFromVerify suppresses mask_id and normalizes to
         try testing.expect(w[0] > w[1] and w[1] > w[2] and w[2] > 0);
         try testing.expectApproxEqAbs(@as(f32, 1.0), w[0] + w[1] + w[2], 1e-5);
     }
+}
+
+test "solospec round: buildDraftEmbeds applies xfm.emb_scale when present" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    // 4-token vocab x 2 hidden: row t = [t + 1, (t + 1) * 2].
+    const table_vals = [_]f32{ 1, 2, 2, 4, 3, 6, 4, 8 };
+    const emb_w = mlx.mlx_array_new_data(&table_vals, &[_]c_int{ 4, 2 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(emb_w);
+    const scale_arr = mlx.mlx_array_new_float(2.0);
+    defer _ = mlx.mlx_array_free(scale_arr);
+
+    var xfm: transformer_mod.Transformer = undefined;
+    xfm.s = s;
+    xfm.config = .{ .model_type = "gemma4", .hidden_size = 2 };
+    xfm.emb_w = emb_w;
+    xfm.emb_s = .{ .ctx = null };
+    xfm.emb_b = .{ .ctx = null };
+    xfm.emb_scale = scale_arr;
+    xfm.rht = null;
+
+    var ctx: SoloSpecCtx = .{};
+    // Empty carry: row 0 = tok 1 ([2,4]*2=[4,8]), row 1 = mask 3 ([4,8]*2=[8,16]).
+    const emb0 = try buildDraftEmbeds(a, &xfm, 1, 3, 2, &ctx, s);
+    defer _ = mlx.mlx_array_free(emb0);
+    var f0 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(f0);
+    try mlx.check(mlx.mlx_astype(&f0, emb0, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(f0));
+    const p0 = mlx.mlx_array_data_float32(f0) orelse return error.MlxError;
+    try testing.expectApproxEqAbs(@as(f32, 4.0), p0[0], 1e-3);
+    try testing.expectApproxEqAbs(@as(f32, 8.0), p0[1], 1e-3);
+    try testing.expectApproxEqAbs(@as(f32, 8.0), p0[2], 1e-3);
+    try testing.expectApproxEqAbs(@as(f32, 16.0), p0[3], 1e-3);
+
+    // Non-empty carry: row 0 = tok 0 ([2,4]), row 1 = 0.5*E[1]+0.5*E[2] = [5,10], row 2 = mask 3 ([8,16]).
+    ctx.carry_len = 1;
+    ctx.carry_k = 2;
+    ctx.carry_ids[0][0] = 1;
+    ctx.carry_ids[0][1] = 2;
+    ctx.carry_weights[0][0] = 0.5;
+    ctx.carry_weights[0][1] = 0.5;
+    const emb1 = try buildDraftEmbeds(a, &xfm, 0, 3, 3, &ctx, s);
+    defer _ = mlx.mlx_array_free(emb1);
+    var f1 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(f1);
+    try mlx.check(mlx.mlx_astype(&f1, emb1, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(f1));
+    const p1 = mlx.mlx_array_data_float32(f1) orelse return error.MlxError;
+    try testing.expectApproxEqAbs(@as(f32, 2.0), p1[0], 1e-3);
+    try testing.expectApproxEqAbs(@as(f32, 5.0), p1[2], 1e-3);
+    try testing.expectApproxEqAbs(@as(f32, 10.0), p1[3], 1e-3);
+    try testing.expectApproxEqAbs(@as(f32, 8.0), p1[4], 1e-3);
 }

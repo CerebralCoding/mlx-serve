@@ -433,7 +433,8 @@ test "ssmRollbackFromCapture: padded verify_len keeps PLE tokens inside the real
     try mlx.check(mlx.mlx_arange(&flat, 0.0, n, 1.0, .float32, s));
     const shape = [_]c_int{ 1, state_len + verify_len, 3 };
     try mlx.check(mlx.mlx_reshape(&e.spec_ple_input, flat, &shape, 3, s));
-    e.spec_ple_tokens = .{ 9, 8, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    e.spec_ple_tokens = @splat(0);
+    @memcpy(e.spec_ple_tokens[0..6], &[_]u32{ 9, 8, 1, 2, 3, 4 });
     e.spec_ple_len = @intCast(state_len + verify_len);
     try ssmRollbackFromCapture(&e, m, @intCast(verify_len), s);
     try t.expect(e.aux_state.ctx != null);

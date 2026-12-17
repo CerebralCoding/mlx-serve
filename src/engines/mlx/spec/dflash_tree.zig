@@ -11,6 +11,7 @@ const DrafterStepResult = @import("drafter.zig").DrafterStepResult;
 const Generator = @import("../generate/generator.zig").Generator;
 const capAcceptedForTokenBudget = @import("verify.zig").capAcceptedForTokenBudget;
 const dflashTraceEnabled = @import("mtp/trace.zig").dflashTraceEnabled;
+const ssm_entry = @import("../ssm/entry.zig");
 const isEosId = @import("../../../sdk/request/stops.zig").isEosId;
 const verifyArgmax = @import("verify.zig").verifyArgmax;
 
@@ -20,8 +21,10 @@ var dflash_copy_logged = false;
 /// A verify forward goes to the GPU every this many layers while the rest
 /// of its graph is built (27B tree rounds: 52.8 -> 50.3 ms).
 pub const VERIFY_PIPELINE_LAYERS: u32 = 4;
-/// Rows of a draft-tree verify: the pending token and up to 15 nodes.
-pub const DFLASH_TREE_W = 16;
+/// DFlash2 draft-tree window ceiling (root plus up to 15 nodes).
+pub const DFLASH2_TREE_W = 16;
+/// Widest draft-tree verify window supported across DFlash and SoloSpec (root plus up to 31 nodes).
+pub const DFLASH_TREE_W = 32;
 /// Context tokens that must back a copied continuation (TensorFold's
 /// "confident" bar: shorter backing lost more rounds than it won at 4k-16k).
 pub const DFLASH_COPY_MATCH = 24;
@@ -48,7 +51,14 @@ pub fn treeNoise(self: *const Generator, allocator: std.mem.Allocator, lat: *con
 /// about what an 8-row one does, so 15 within the lattice's depth;
 /// elsewhere a node per position.
 pub fn dflashTreeNodes(m: u32) usize {
-    return if (transformer_mod.naxAvailable()) DFLASH_TREE_W - 1 else @min(m, DFLASH_TREE_W - 1);
+    return if (transformer_mod.naxAvailable()) DFLASH2_TREE_W - 1 else @min(m, DFLASH2_TREE_W - 1);
+}
+
+/// Nodes a SoloSpec draft tree takes: up to 31 (W=32) on NAX, capped at 15 (W=16) elsewhere where
+/// non-NAX row-exact matmuls (`simd_qmm`/`rowqmv`) cap at 16 rows.
+pub fn solospecTreeNodes(d: usize) usize {
+    const cap: usize = if (transformer_mod.naxAvailable()) DFLASH_TREE_W - 1 else DFLASH2_TREE_W - 1;
+    return @min(d, cap);
 }
 
 pub fn dflashTreeRound(
@@ -260,7 +270,7 @@ pub fn commitTreePath(
         }
         var kept: [DFLASH_TREE_W]i32 = undefined;
         for (path_rows[0..n_commit], kept[0..n_commit]) |r, *k| k.* = @intCast(r);
-        for (entries) |*entry| try transformer_mod.ssmCommitTreePath(entry, kept[0..n_commit], conv_rows, s);
+        for (entries) |*entry| try ssm_entry.ssmCommitTreePathLen(entry, kept[0..n_commit], conv_rows, @intCast(w), s);
     }
     self.ctx.moe_seq_offset.* = anchor_pos + n_commit;
     if (accepted + 1 < w) self.partial_rounds += 1;
@@ -317,4 +327,26 @@ test "walkTree stops before EOS and leaves next_pending on the EOS token" {
     try testing.expectEqual(@as(u32, 0), accepted0);
     try testing.expectEqual(@as(u32, 0), path_rows[0]);
     try testing.expectEqual(@as(i32, 2), ids_root_eos[path_rows[accepted0]]);
+}
+
+test "dflashTreeNodes stays at 15 while solospecTreeNodes scales to 31 on NAX, and walkTree handles W=32" {
+    const testing = std.testing;
+    try testing.expectEqual(@as(usize, 15), dflashTreeNodes(31));
+    const want_ss: usize = if (transformer_mod.naxAvailable()) 31 else 15;
+    try testing.expectEqual(want_ss, solospecTreeNodes(31));
+    try testing.expectEqual(@as(usize, 5), solospecTreeNodes(5));
+
+    // 32-node chain (0 -> 1 -> ... -> 31): walk all 31 accepted drafts.
+    var parents: [DFLASH_TREE_W]i32 = undefined;
+    var toks: [DFLASH_TREE_W]i32 = undefined;
+    var ids: [DFLASH_TREE_W]i32 = undefined;
+    for (0..DFLASH_TREE_W) |i| {
+        parents[i] = if (i == 0) -1 else @intCast(i - 1);
+        toks[i] = @intCast(100 + i);
+        ids[i] = @intCast(101 + i);
+    }
+    var path_rows: [DFLASH_TREE_W]u32 = undefined;
+    const accepted = walkTree(&parents, &toks, &ids, &.{}, &path_rows);
+    try testing.expectEqual(@as(u32, DFLASH_TREE_W - 1), accepted);
+    for (0..DFLASH_TREE_W) |i| try testing.expectEqual(@as(u32, @intCast(i)), path_rows[i]);
 }

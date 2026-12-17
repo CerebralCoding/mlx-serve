@@ -242,10 +242,18 @@ pub fn resolveInDirDrafter(io: std.Io, allocator: std.mem.Allocator, model_dir: 
 }
 
 fn servesAsDrafter(io: std.Io, allocator: std.mem.Allocator, dir: []const u8) bool {
-    if (!probeIsDflash(io, allocator, dir)) return false;
-    var cfg = parseConfig(io, allocator, dir) catch return false;
-    cfg.deinit(allocator);
-    return true;
+    if (probeIsDflash(io, allocator, dir)) {
+        var cfg = parseConfig(io, allocator, dir) catch return false;
+        cfg.deinit(allocator);
+        return true;
+    }
+    const solospec_cfg = @import("../solospec/config.zig");
+    if (solospec_cfg.probeIsSoloSpec(io, allocator, dir)) {
+        var cfg = solospec_cfg.parseConfig(io, allocator, dir) catch return false;
+        cfg.deinit(allocator);
+        return true;
+    }
+    return false;
 }
 
 pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !DflashConfig {
@@ -3481,6 +3489,25 @@ test "dflash: a pack's one servable drafter subfolder stands in for drafter/" {
     const own = resolveInDirDrafter(io, allocator, model_dir) orelse return error.TestExpectedInDirDrafter;
     defer allocator.free(own);
     try testing.expect(std.mem.endsWith(u8, own, "/" ++ IN_DIR_SUBDIR));
+}
+
+test "dflash: a pack's one SoloSpec subfolder stands in for drafter/" {
+    const allocator = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const model_dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    try tmp.dir.createDirPath(io, "Qwen3.5-SoloSpec");
+    var sub = try tmp.dir.openDir(io, "Qwen3.5-SoloSpec", .{});
+    defer sub.close(io);
+    try sub.writeFile(io, .{ .sub_path = "adapter_config.json", .data = "{\"peft_type\":\"LORA\",\"r\":8,\"lora_alpha\":16,\"target_modules\":[\"o_proj\"]}" });
+    try sub.writeFile(io, .{ .sub_path = "adapter_model.safetensors", .data = "stub" });
+
+    const found = resolveInDirDrafter(io, allocator, model_dir) orelse return error.TestExpectedInDirDrafter;
+    defer allocator.free(found);
+    try testing.expect(std.mem.endsWith(u8, found, "/Qwen3.5-SoloSpec"));
 }
 
 test "dflash: no wide verify lane caps the block at the split-K width" {

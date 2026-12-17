@@ -440,7 +440,7 @@ fn decLaunch(comptime c: Cfg) metal.Launch {
             .outputs = &.{ "y", "conv_out", "state_out", "state_seq" },
             .source = dec.K1S_SOURCE,
             .header = dec.HEADER,
-            .tg_bytes = dec.MAX_SEQ * ((DK + DK + DV) * 4 + 8),
+            .tg_bytes = dec.SEQ_MAX_SEQ * ((DK + DK + DV) * 4 + 8),
             .m1 = if (c.nt > 256) 1024 else if (c.st == .bfloat16) 448 else 832,
             .m2 = if (c.nt > 256) 1024 else if (c.st == .bfloat16) 448 else 832,
             .min_gen = if (c.nt > 256) 17 else 13,
@@ -565,7 +565,8 @@ const Dec = struct {
     fn rowsOk(self: *const Dec, s: usize) bool {
         return switch (self.cfg.kind) {
             .k1, .k1_fold, .k2 => s >= 1,
-            .k1s, .k1p, .k1tr, .k1r => s >= 1 and s <= dec.MAX_SEQ,
+            .k1s => s >= 1 and s <= dec.SEQ_MAX_SEQ,
+            .k1p, .k1tr, .k1r => s >= 1 and s <= dec.MAX_SEQ,
             .fold => s >= 1 and s <= dec.FOLD_MAX_SEQ,
             .prework, .normgate => s >= 1 and s <= 64,
         };
@@ -1250,14 +1251,14 @@ fn registerDecode(set: *kc.Set) !void {
     try addDec(set, "gdn_decode_recur_seq_fold bf16 sigmoid, f32 state (gated, conv, B=2)", .{ .kind = .fold, .st = f32s, .swish = false, .reads = .act, .batch = 2 }, &.{3});
     try addDec(set, "gdn_decode_recur_seq_fold bf16 sigmoid, f32 state (states)", .{ .kind = .fold, .st = f32s, .swish = false, .reads = .wide }, &.{ 2, 8 });
     try addDec(set, "gdn_decode_recur_seq_fold bf16 sigmoid, f32 state (states, B=2)", .{ .kind = .fold, .st = f32s, .swish = false, .reads = .wide, .batch = 2 }, &.{3});
-    try addDec(set, "gdn_decode_tree_pre bf16, bf16 gate (q, k, v, g)", .{ .kind = .k1p, .reads = .wide }, &.{ 2, 8, 16 });
-    try addDec(set, "gdn_decode_tree_pre bf16 (conv input)", .{ .kind = .k1p, .reads = .act }, &.{ 2, 8, 16 });
-    try addDec(set, "gdn_decode_tree_pre bf16, f32 gate (q, k, v, g)", .{ .kind = .k1p, .st = f32s, .reads = .wide }, &.{ 2, 8 });
-    try addDec(set, "gdn_decode_tree bf16, bf16 state", .{ .kind = .k1tr }, &.{ 2, 8, 16 });
-    try addDec(set, "gdn_decode_tree bf16, f32 state", .{ .kind = .k1tr, .st = f32s }, &.{ 2, 8 });
-    try addDec(set, "gdn_decode_replay bf16 state", .{ .kind = .k1r }, &.{ 2, 8, 16 });
-    try addDec(set, "gdn_decode_replay f32 state (conv)", .{ .kind = .k1r, .st = f32s, .reads = .act }, &.{ 2, 8 });
-    try addDec(set, "gdn_decode_replay f32 state (state)", .{ .kind = .k1r, .st = f32s, .reads = .wide }, &.{ 2, 8 });
+    try addDec(set, "gdn_decode_tree_pre bf16, bf16 gate (q, k, v, g)", .{ .kind = .k1p, .reads = .wide }, &.{ 2, 8, 16, 32 });
+    try addDec(set, "gdn_decode_tree_pre bf16 (conv input)", .{ .kind = .k1p, .reads = .act }, &.{ 2, 8, 16, 32 });
+    try addDec(set, "gdn_decode_tree_pre bf16, f32 gate (q, k, v, g)", .{ .kind = .k1p, .st = f32s, .reads = .wide }, &.{ 2, 8, 32 });
+    try addDec(set, "gdn_decode_tree bf16, bf16 state", .{ .kind = .k1tr }, &.{ 2, 8, 16, 32 });
+    try addDec(set, "gdn_decode_tree bf16, f32 state", .{ .kind = .k1tr, .st = f32s }, &.{ 2, 8, 32 });
+    try addDec(set, "gdn_decode_replay bf16 state", .{ .kind = .k1r }, &.{ 2, 8, 16, 32 });
+    try addDec(set, "gdn_decode_replay f32 state (conv)", .{ .kind = .k1r, .st = f32s, .reads = .act }, &.{ 2, 8, 32 });
+    try addDec(set, "gdn_decode_replay f32 state (state)", .{ .kind = .k1r, .st = f32s, .reads = .wide }, &.{ 2, 8, 32 });
 }
 
 pub fn register(set: *kc.Set) !void {

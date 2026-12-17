@@ -1,12 +1,14 @@
 //! engines/mlx/ssm/entry.
 //! Owns SSMCacheEntry, arrayBytes, qsaRawKeyBytes, ssmEntryBytes, SSMCacheEntrySnapshot, ssmSnapshot, and 7 more.
 
+const std = @import("std");
 const qwen4_mod = @import("../../../plugins/qwen4_exp/qwen4_exp.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const gdn_decode = @import("../../../sdk/blocks/gdn/decode.zig");
 const materializedOwnedCopy = @import("../../../mlx/array.zig").materializedOwnedCopy;
 const plePrevAfterAccept = @import("../../../plugins/qwen4_exp/ple.zig").plePrevAfterAccept;
 const qsaHistoryRows = @import("../../../plugins/qwen4_exp/qsa/checkpoint.zig").qsaHistoryRows;
+const QSA_RING_ROWS = @import("../../../plugins/qwen4_exp/qsa/history.zig").QSA_RING_ROWS;
 const qsaResliceToKeep = @import("../../../plugins/qwen4_exp/qsa/history.zig").qsaResliceToKeep;
 const ssmFreeQsaState = @import("../../../plugins/qwen4_exp/qsa/history.zig").ssmFreeQsaState;
 const truncatePooled = @import("../../../plugins/qwen4_exp/qsa/history.zig").truncatePooled;
@@ -52,7 +54,7 @@ pub const SSMCacheEntry = struct {
     /// of the verify forward, so a partial accept slices instead of
     /// re-forwarding. Null / 0 outside a capturing verify.
     spec_ple_input: mlx.mlx_array = .{ .ctx = null },
-    spec_ple_tokens: [32]u32 = @splat(0),
+    spec_ple_tokens: [40]u32 = @splat(0),
     spec_ple_len: u32 = 0,
     /// QSA: pooled + normed + roped block keys `[B, nb, idx_hd]` for the
     /// complete blocks of `aux_state`, extended incrementally per forward.
@@ -347,6 +349,114 @@ pub fn splitSpecCaptures(s: mlx.mlx_stream, m: *const SSMCacheEntry, e: *SSMCach
 /// state from the capture's conv-input rows `conv_rows` (0..2 the pre-verify
 /// conv state, 3 + r window row r).
 pub fn ssmCommitTreePath(entry: *SSMCacheEntry, path: []const i32, conv_rows: [3]i32, s: mlx.mlx_stream) !void {
+    return ssmCommitTreePathLen(entry, path, conv_rows, 0, s);
+}
+
+/// Tree-verify commit with the verify window length `verify_len` (`W`): handles QSA full-attention
+/// raw-key commit, PLE dilated-conv window + n-gram token history commit, and GDN state replay /
+/// conv-window gather.
+pub fn ssmCommitTreePathLen(entry: *SSMCacheEntry, path: []const i32, conv_rows: [3]i32, verify_len: u32, s: mlx.mlx_stream) !void {
+    // 1. QSA full-attention layer: tree verify left `aux_state`/`qsa_pooled`/`qsa_hist_rows` at
+    //    `anchor_pos` and stashed the tree's raw indexer keys `[B, W, idx_hd]` in `spec_conv_input`.
+    //    Full-attention layers carry an empty `conv_state` handle (`mlx_array_new()`, size 0) or null.
+    const no_conv = entry.conv_state.ctx == null or mlx.mlx_array_size(entry.conv_state) == 0;
+    if (no_conv and entry.spec_conv_input.ctx != null) {
+        const idx = mlx.mlx_array_new_data(path.ptr, &[_]c_int{@intCast(path.len)}, 1, .int32);
+        defer _ = mlx.mlx_array_free(idx);
+        var kept_k = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(kept_k);
+        try mlx.check(mlx.mlx_take_axis(&kept_k, entry.spec_conv_input, idx, 1, s));
+
+        const old_hist = qsaHistoryRows(entry);
+        const n_commit: c_int = @intCast(path.len);
+        const new_hist = old_hist + n_commit;
+        const ratio = @max(entry.qsa_ratio, 1);
+        const nb_cached: c_int = if (entry.qsa_pooled.ctx != null) mlx.getShape(entry.qsa_pooled)[1] else 0;
+        // Keep at least `new_hist - nb_cached * ratio` rows so the next forward can catch up `qsa_pooled`
+        // even when a full W=32 accept sits on top of an unpooled partial block.
+        const max_rows: c_int = @max(QSA_RING_ROWS, new_hist - nb_cached * ratio);
+
+        var combined = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(combined);
+        const has_prev = entry.aux_state.ctx != null and mlx.getShape(entry.aux_state)[1] > 0;
+        if (has_prev) {
+            const parts = [_]mlx.mlx_array{ entry.aux_state, kept_k };
+            const vec = mlx.mlx_vector_array_new_data(&parts, 2);
+            defer _ = mlx.mlx_vector_array_free(vec);
+            try mlx.check(mlx.mlx_concatenate_axis(&combined, vec, 1, s));
+        } else {
+            try mlx.check(mlx.mlx_array_set(&combined, kept_k));
+        }
+
+        const csh = mlx.getShape(combined);
+        const keep_rows: c_int = @min(csh[1], max_rows);
+        var tail = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(tail);
+        if (keep_rows < csh[1]) {
+            try mlx.check(mlx.mlx_slice(
+                &tail,
+                combined,
+                &[_]c_int{ 0, csh[1] - keep_rows, 0 },
+                3,
+                &[_]c_int{ csh[0], csh[1], csh[2] },
+                3,
+                &[_]c_int{ 1, 1, 1 },
+                3,
+                s,
+            ));
+        } else {
+            try mlx.check(mlx.mlx_array_set(&tail, combined));
+        }
+        const owned = try materializedOwnedCopy(s, tail);
+
+        if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
+        if (entry.qsa_key_buf.ctx != null) _ = mlx.mlx_array_free(entry.qsa_key_buf);
+        if (entry.qsa_score_bank.ctx != null) _ = mlx.mlx_array_free(entry.qsa_score_bank);
+        if (entry.qsa_score_buf.ctx != null) _ = mlx.mlx_array_free(entry.qsa_score_buf);
+        entry.aux_state = owned;
+        entry.qsa_key_buf = .{ .ctx = null };
+        entry.qsa_key_rows = keep_rows;
+        entry.qsa_score_bank = .{ .ctx = null };
+        entry.qsa_score_buf = .{ .ctx = null };
+        entry.qsa_score_blocks = 0;
+        entry.qsa_hist_rows = new_hist;
+        return;
+    }
+
+    // 2. PLE layer (coexists with GDN on the same layer — do not return early).
+    if (entry.spec_ple_input.ctx != null) {
+        if (verify_len == 0) return error.SpecTreeUnsupported;
+        const ci_shape = mlx.getShape(entry.spec_ple_input); // [B, state_len + W, hc*H]
+        const state_len: c_int = ci_shape[1] - @as(c_int, @intCast(verify_len));
+        var ple_rows: [64]i32 = undefined;
+        if (state_len <= 0 or state_len > @as(c_int, @intCast(ple_rows.len))) return error.SpecTreeUnsupported;
+        const accepted: i32 = @intCast(path.len - 1);
+        const sl: usize = @intCast(state_len);
+        for (0..sl) |i| {
+            const dd: i32 = accepted - (state_len - 1) + @as(i32, @intCast(i));
+            ple_rows[i] = if (dd < 0) state_len + dd else state_len + path[@intCast(dd)];
+        }
+        const idx = mlx.mlx_array_new_data(&ple_rows, &[_]c_int{state_len}, 1, .int32);
+        defer _ = mlx.mlx_array_free(idx);
+        var view = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(view);
+        try mlx.check(mlx.mlx_take_axis(&view, entry.spec_ple_input, idx, 1, s));
+        const owned = try materializedOwnedCopy(s, view);
+        ssmFreeQsaState(entry);
+        entry.aux_state = owned;
+        if (entry.spec_ple_len > verify_len) {
+            const ctx_len: usize = @as(usize, entry.spec_ple_len) - @as(usize, verify_len);
+            const cl: i32 = @intCast(ctx_len);
+            for (0..ctx_len) |i| {
+                const dd: i32 = accepted - (cl - 1) + @as(i32, @intCast(i));
+                const src_idx: usize = if (dd < 0) @intCast(cl + dd) else @intCast(cl + path[@intCast(dd)]);
+                entry.ple_prev[i] = entry.spec_ple_tokens[src_idx];
+            }
+            entry.ple_prev_valid = true;
+        }
+    }
+
+    // 3. GDN / gated-conv recurrence commit.
     if (entry.spec_prework.k.ctx != null) {
         const sh = mlx.getShape(entry.spec_state_in); // [B, Hv, Dv, Dk]
         const g = gdn_decode.Geometry{ .hk = mlx.getShape(entry.spec_prework.k)[1], .hv = sh[1], .dk = sh[3], .dv = sh[2] };
@@ -479,4 +589,129 @@ pub fn ssmRollbackFromCapture(entry: *SSMCacheEntry, accepted: u32, verify_len: 
             .aux = patch_aux,
         });
     }
+}
+
+// ── tests ──
+
+test "ssmCommitTreePathLen: QSA layer gathers accepted path keys and retains unpooled rows up to W=32" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const testing = std.testing;
+    const s = mlx.gpuStream();
+    const hd: c_int = 4;
+
+    // Anchor at 10 (nb_cached=2 blocks of ratio=4, leftover=2 raw rows in aux_state).
+    // Full-attention layers initialize `conv_state` via `mlx_array_new()` (non-null ctx, size 0).
+    var entry: SSMCacheEntry = .{
+        .conv_state = mlx.mlx_array_new(),
+        .ssm_state = .{ .ctx = null },
+        .initialized = true,
+        .qsa_ratio = 4,
+        .qsa_hist_rows = 10,
+        .qsa_key_rows = 2,
+    };
+    defer {
+        ssmFreeSpecCapture(&entry);
+        ssmFreeQsaState(&entry);
+        _ = mlx.mlx_array_free(entry.conv_state);
+    }
+    const prev_data = [_]f32{ 1, 1, 1, 1, 2, 2, 2, 2 };
+    entry.aux_state = mlx.mlx_array_new_data(&prev_data, &[_]c_int{ 1, 2, hd }, 3, .float32);
+    entry.qsa_pooled = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_ones(&entry.qsa_pooled, &[_]c_int{ 1, 2, hd }, 3, .float32, s));
+    entry.qsa_pooled_blocks = 2;
+    entry.qsa_key_buf = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_ones(&entry.qsa_key_buf, &[_]c_int{ 1, 4, hd }, 3, .float32, s));
+    entry.qsa_score_bank = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_ones(&entry.qsa_score_bank, &[_]c_int{ 1, 1, hd, 2 }, 4, .float32, s));
+    entry.qsa_score_blocks = 2;
+
+    // W=32 tree raw keys: row r filled with float(100 + r).
+    var tree_data: [32 * 4]f32 = undefined;
+    for (0..32) |r| for (0..4) |c| {
+        tree_data[r * 4 + c] = @floatFromInt(100 + r);
+    };
+    entry.spec_conv_input = mlx.mlx_array_new_data(&tree_data, &[_]c_int{ 1, 32, hd }, 3, .float32);
+
+    // Commit a non-contiguous path [0, 3, 7] first -> 2 + 3 = 5 rows, hist = 13.
+    try ssmCommitTreePathLen(&entry, &.{ 0, 3, 7 }, .{ 0, 1, 2 }, 32, s);
+    try testing.expectEqual(@as(c_int, 13), entry.qsa_hist_rows);
+    try testing.expectEqual(@as(c_int, 5), entry.qsa_key_rows);
+    try testing.expect(entry.qsa_key_buf.ctx == null);
+    try testing.expect(entry.qsa_score_bank.ctx == null);
+    try testing.expectEqual(@as(c_int, 0), entry.qsa_score_blocks);
+    try testing.expect(entry.qsa_pooled.ctx != null);
+    try mlx.check(mlx.mlx_array_eval(entry.aux_state));
+    const ptr = mlx.mlx_array_data_float32(entry.aux_state) orelse return error.MlxError;
+    try testing.expectEqual(@as(f32, 1), ptr[0]);
+    try testing.expectEqual(@as(f32, 2), ptr[4]);
+    try testing.expectEqual(@as(f32, 100), ptr[8]);
+    try testing.expectEqual(@as(f32, 103), ptr[12]);
+    try testing.expectEqual(@as(f32, 107), ptr[16]);
+
+    // Full W=32 accept on top of unpooled leftover keeps all 37 unpooled rows (not clamped to 32).
+    var full_path: [32]i32 = undefined;
+    for (&full_path, 0..) |*p, i| p.* = @intCast(i);
+    try ssmCommitTreePathLen(&entry, &full_path, .{ 0, 1, 2 }, 32, s);
+    try testing.expectEqual(@as(c_int, 45), entry.qsa_hist_rows);
+    try testing.expectEqual(@as(c_int, 37), entry.qsa_key_rows);
+    try testing.expectEqual(@as(c_int, 37), mlx.getShape(entry.aux_state)[1]);
+}
+
+test "ssmCommitTreePathLen: PLE + GDN layer updates aux_state, ple_prev, and conv_state along path" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const testing = std.testing;
+    const s = mlx.gpuStream();
+
+    // state_len = 4, W = 6 -> spec_ple_input [1, 10, 2]; conv_state [1, 3, 2], spec_conv_input [1, 9, 2].
+    var entry: SSMCacheEntry = .{
+        .conv_state = mlx.mlx_array_new(),
+        .ssm_state = .{ .ctx = null },
+        .initialized = true,
+    };
+    defer {
+        ssmFreeSpecCapture(&entry);
+        ssmFreeQsaState(&entry);
+        _ = mlx.mlx_array_free(entry.conv_state);
+    }
+    try mlx.check(mlx.mlx_zeros(&entry.conv_state, &[_]c_int{ 1, 3, 2 }, 3, .float32, s));
+
+    var ple_in: [10 * 2]f32 = undefined;
+    for (0..10) |r| {
+        ple_in[r * 2] = @floatFromInt(r);
+        ple_in[r * 2 + 1] = @floatFromInt(r * 10);
+    }
+    entry.spec_ple_input = mlx.mlx_array_new_data(&ple_in, &[_]c_int{ 1, 10, 2 }, 3, .float32);
+    // ctx_len = 2 (prev = [50, 60]), tree tokens = [100, 101, 102, 103, 104, 105].
+    const toks = [_]u32{ 50, 60, 100, 101, 102, 103, 104, 105 };
+    @memcpy(entry.spec_ple_tokens[0..toks.len], &toks);
+    entry.spec_ple_len = toks.len;
+
+    var conv_in: [9 * 2]f32 = undefined;
+    for (0..9) |r| {
+        conv_in[r * 2] = @floatFromInt(200 + r);
+        conv_in[r * 2 + 1] = @floatFromInt(300 + r);
+    }
+    entry.spec_conv_input = mlx.mlx_array_new_data(&conv_in, &[_]c_int{ 1, 9, 2 }, 3, .float32);
+
+    // Accepted path [0, 2, 5] (accepted = 2):
+    //   PLE rows: dd = -1, 0, 1, 2 -> [3, 4+0, 4+2, 4+5] = [3, 4, 6, 9]
+    //   ple_prev (ctx_len=2): dd = 1, 2 -> toks[2+2]=102, toks[2+5]=105
+    //   conv_rows = [3+0, 3+2, 3+5] = [3, 5, 8]
+    try ssmCommitTreePathLen(&entry, &.{ 0, 2, 5 }, .{ 3, 5, 8 }, 6, s);
+    try testing.expect(entry.ple_prev_valid);
+    try testing.expectEqualSlices(u32, &.{ 102, 105 }, entry.ple_prev[0..2]);
+
+    try mlx.check(mlx.mlx_array_eval(entry.aux_state));
+    const ap = mlx.mlx_array_data_float32(entry.aux_state) orelse return error.MlxError;
+    try testing.expectEqual(@as(f32, 3), ap[0]);
+    try testing.expectEqual(@as(f32, 4), ap[2]);
+    try testing.expectEqual(@as(f32, 6), ap[4]);
+    try testing.expectEqual(@as(f32, 9), ap[6]);
+
+    // Verify GDN conv_state ALSO updated (no early return after PLE).
+    try mlx.check(mlx.mlx_array_eval(entry.conv_state));
+    const cp = mlx.mlx_array_data_float32(entry.conv_state) orelse return error.MlxError;
+    try testing.expectEqual(@as(f32, 203), cp[0]);
+    try testing.expectEqual(@as(f32, 205), cp[2]);
+    try testing.expectEqual(@as(f32, 208), cp[4]);
 }

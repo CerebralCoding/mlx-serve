@@ -583,7 +583,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         .kv_bits = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits,
         .repeats = slot.sampling.repeats(),
         .seed = slot.sampling.seed,
-        .spec = if (use_solospec) .dflash else if (use_dflash) .dflash else if (use_mtp) .mtp else if (use_drafter) .drafter else if (use_pld) .pld else .off,
+        .spec = if (use_solospec) .solospec else if (use_dflash) .dflash else if (use_mtp) .mtp else if (use_drafter) .drafter else if (use_pld) .pld else .off,
         .solo_rounds = @import("batching/verdict.zig").slotSingleFlight(sch.no_batched_decode, slot),
     });
     // Per-chunk prefill width context. Stack-scoped like `interleave_ctx`.

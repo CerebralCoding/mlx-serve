@@ -67,9 +67,12 @@ const intree = @import("../plugin/intree.zig");
 const plugin_driver = @import("../plugin/driver.zig");
 const plugin_settle = @import("../plugin/settle.zig");
 
-/// The most rows a spec round's verify writes past its last accepted token: an MTP chain at its deepest, or a DFlash
-/// block.
-pub const verify_rows_max: usize = @max(mtp_group_planner.MAX_DEPTH + 1, dflash_policy.MAX_ROWS);
+/// The most rows a spec round's verify writes past its last accepted token: an MTP chain at its deepest, or a
+/// DFlash / SoloSpec tree.
+pub const verify_rows_max: usize = @max(
+    @max(mtp_group_planner.MAX_DEPTH + 1, dflash_policy.MAX_ROWS),
+    @import("../spec/dflash_tree.zig").DFLASH_TREE_W,
+);
 
 /// The ONE home of per-request fields that are identical for every
 /// spec-dispatch arm: each arm builds its own `Generator` literal and returns
@@ -106,8 +109,11 @@ pub fn initWithOptions(
     else
         xfm.suppress_mask;
     // MLX_SERVE_KEYED_SAMPLING: every clean sampled request keyed, not only a row-exact trunk's; DSpark's stochastic
-    // arm then takes the serial verdict (spec/dspark.zig `serialVerdict`).
-    sampling.keyed = (xfm.config.rowExactDecode() or (env.on(.MLX_SERVE_KEYED_SAMPLING) and !sampling.shapesLogits())) and mlx.metalKernelsAvailable(); // the keyed sampler is a Metal kernel
+    // arm then takes the serial verdict (spec/dspark.zig `serialVerdict`). SoloSpec and `Caps.spec_tree` trunks with
+    // a bound drafter also key clean sampled requests so tree verify matches serial draws without `rowExactDecode()`.
+    const plugin_spec_tree = if (xfm.config.plugin) |pb| pb.parsed.caps.spec_tree else false;
+    const spec_keyed = (options_in.solospec_enabled or (xfm.config.dflash_bound and plugin_spec_tree)) and !sampling.shapesLogits();
+    sampling.keyed = (xfm.config.rowExactDecode() or spec_keyed or (env.on(.MLX_SERVE_KEYED_SAMPLING) and !sampling.shapesLogits())) and mlx.metalKernelsAvailable(); // the keyed sampler is a Metal kernel
     sampling.position_base = pickLookupPromptSource(prompt_ids, options_in.lookup_prompt).len;
     // Spec drafts and verify rows share the serial sampler's keys, so an
     // unseeded sampled request gets its own random seed.

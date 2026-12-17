@@ -93,7 +93,7 @@ pub const Plan = struct {
     spec: Spec,
     solo_rounds: bool,
 
-    pub const Spec = enum(u8) { off, pld, drafter, mtp, dflash };
+    pub const Spec = enum(u8) { off, pld, drafter, mtp, dflash, solospec };
 
     /// The plan with its `moved` event undone: the part that must equal across fresh servers.
     pub fn digest(p: Plan) u64 {
@@ -144,8 +144,11 @@ test "repro: the plan digest follows the request's numerics, and a width off the
         .{ .planned = 8192, .width = 8192, .kv_bits = 16, .repeats = true, .seed = 8, .spec = .off, .solo_rounds = false },
         .{ .planned = 8192, .width = 8192, .kv_bits = 16, .repeats = true, .seed = null, .spec = .off, .solo_rounds = false },
         .{ .planned = 8192, .width = 8192, .kv_bits = 16, .repeats = true, .seed = 7, .spec = .dflash, .solo_rounds = false },
+        .{ .planned = 8192, .width = 8192, .kv_bits = 16, .repeats = true, .seed = 7, .spec = .solospec, .solo_rounds = false },
         .{ .planned = 8192, .width = 8192, .kv_bits = 16, .repeats = true, .seed = 7, .spec = .off, .solo_rounds = true },
     }) |other| try testing.expect(other.digest() != base.digest());
+    try testing.expect((Plan{ .planned = 8192, .width = 8192, .kv_bits = 16, .repeats = true, .seed = 7, .spec = .solospec, .solo_rounds = false }).digest() !=
+        (Plan{ .planned = 8192, .width = 8192, .kv_bits = 16, .repeats = true, .seed = 7, .spec = .dflash, .solo_rounds = false }).digest());
 
     var buf: [160]u8 = undefined;
     try testing.expect(std.mem.indexOf(u8, line(&buf, 0xab, base), "moved") == null);
