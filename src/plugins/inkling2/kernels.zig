@@ -1312,7 +1312,13 @@ pub fn splitKps(most: c_int, here: usize) c_int {
 
 /// Tree metadata for a tree-structured verify forward: `parent` `[NSLOT, RPS]` int32 (per-row parent within slot,
 /// -1 for root) and `meta` `[NSLOT * RPS, 2]` int32 (`{ depth, ancestors_mask }` per row).
-pub const TreeCtx = struct { parent: Array, meta: Array };
+pub const TreeCtx = struct {
+    parent: Array,
+    meta: Array,
+    /// Optional host-side depths and ancestor masks for op-chain fallback past `open_rows` (W = 17..32).
+    depths: ?[]const i32 = null,
+    masks: ?[]const u32 = null,
+};
 
 /// `relsplit_nax.metal`: single-pass 2..16-row NAX split-K relative attention (no Q transpose, no tau ops, no sink
 /// cast, no second pass for 9..16 rows, direct gated output when `splits == 1`). Null where NAX does not serve it.
@@ -1666,7 +1672,7 @@ pub fn commitPaths(c: *block.Ctx, cfg: *const Config, opens: []const Open, paths
 /// `layers.attend`: appends the visit's k and v, reads under the bias and the `sinks`, gates. An `open` verify reads
 /// the cache's rows with its own behind them and appends nothing.
 /// `raw`: one row's read is returned without its output gate, which `oGated` folds into the output projection.
-fn attend(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*const layers.Consts, p: *const Prep, sinks: Array, open: ?*Open, raw: bool) !Array {
+fn attend(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*const layers.Consts, p: *const Prep, sinks: Array, open: ?*Open, tree_ctx: ?TreeCtx, raw: bool) !Array {
     const g = c.g;
     const heads: c_int = @intCast(cfg.num_attention_heads);
     const hd: c_int = @intCast(cfg.head_dim);
@@ -1677,11 +1683,23 @@ fn attend(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*const la
         if (s < 2) return error.Inkling2DraftVerify;
         o.k = try o.g.keep(p.k);
         o.v = try o.g.keep(p.v);
-        return attendOpen(c, L, cfg, consts, p, sinks, if (o.tree) |t| t.meta else null);
+        return attendOpen(c, L, cfg, consts, p, sinks, o.tree);
+    }
+    if (tree_ctx) |tctx| {
+        if (s < 2) return error.Inkling2DraftVerify;
+        const out = try attendOpen(c, L, cfg, consts, p, sinks, tctx);
+        var view = try layers.appendKv(c, c.cache(), L.global, cfg, p.k, p.v, 0);
+        kv.release(c, &view);
+        return out;
     }
     var view = try layers.appendKv(c, c.cache(), L.global, cfg, p.k, p.v, if (span > 0) band.view(span, hd, offset + s, s).span else 0);
     defer kv.release(c, &view);
     if (s > 1) {
+        if (c.bidirectional) {
+            const dv = kv.dense(view);
+            const attn = try layers.wideReadParts(g, L, cfg, p.q, p.rel, sinks, dv.k, dv.v, offset, true);
+            return gated(g, attn, p.gate, s);
+        }
         if (!p.q_head_major) if (try @import("decode_nax.zig").splitReadQuant(g, L, cfg, consts, p.q, p.rel, sinks, &.{view}, null, &.{offset}, p.gate, s, null)) |o| return o;
         const dv = kv.dense(view);
         return readRows(g, L, cfg, consts, p, sinks, dv.k, dv.v, offset, s);
@@ -1695,13 +1713,14 @@ fn attend(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*const la
 }
 
 /// An open verify's read: each slot's `c.rows` rows read its own cache where it lies, its own rows behind it.
-fn attendOpen(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*const layers.Consts, p: *const Prep, sinks: Array, tree_meta: ?Array) !Array {
+fn attendOpen(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*const layers.Consts, p: *const Prep, sinks: Array, tree: ?TreeCtx) !Array {
     const g = c.g;
     const n = c.caches.len;
     const s = c.rows;
     const heads: c_int = @intCast(cfg.num_attention_heads);
     const hd: c_int = @intCast(cfg.head_dim);
     const span: u32 = if (L.global) 0 else cfg.sliding_window;
+    const tree_meta: ?Array = if (tree) |t| t.meta else null;
     var views: [max_slots]abi.KvView = undefined;
     var made: usize = 0;
     defer for (views[0..made]) |*v| kv.release(c, v);
@@ -1731,7 +1750,13 @@ fn attendOpen(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*cons
     // Dense open verify: 8-lane NAX kernel on M5+, 4-lane M4 kernel off NAX (and tiny/f32 shapes).
     if (try @import("decode_nax.zig").splitReadDense(g, L, cfg, consts, p.q, p.rel, sinks, whole_k[0..n], whole_v[0..n], whole_cap[0..n], .{ p.k, p.v }, whole_at[0..n], p.gate, s, tree_meta)) |read| return read;
     if (try splitReadLanesM4(g, L, cfg, p.q, p.rel, sinks, whole_k[0..n], whole_v[0..n], .{ p.k, p.v }, whole_at[0..n], p.gate, s, tree_meta)) |read| return read;
-    if (tree_meta != null) return error.Inkling2TreeAttend;
+    if (tree) |t| {
+        if (n == 1) if (t.depths) |depths| if (t.masks) |masks| {
+            const attn = try layers.wideReadTree(g, L, cfg, p.q, p.rel, sinks, whole_k[0], whole_v[0], p.k, p.v, whole_at[0], depths, masks);
+            return gated(g, attn, p.gate, s);
+        };
+        return error.Inkling2TreeAttend;
+    }
     for (c.positions, 0..) |position, i| {
         const dv = kv.dense(views[i]);
         const keys = ops.shape(dv.k)[2];
@@ -2745,7 +2770,7 @@ pub fn convState(g: *Graph, st: Array, kp: Array, vp: Array, op: Array, xm: Arra
 /// One visit of one sequence's rows `[1, S, D]`: `layers.layerForward`, or null where the kernels do not run (nothing
 /// is appended then). `bank` is the last pass's bank and normed output on a later loop pass; `open` a draft verify's
 /// visit. Batched slots (`c.slots` > 1) are the rows, each a sequence of its own with its own cache and conv state.
-pub fn visit(c: *block.Ctx, L: *const Layer, w: *const Body, h: Array, blocks: ?Array, bank: ?[2]Array, open: ?*Open) !?layers.Post {
+pub fn visit(c: *block.Ctx, L: *const Layer, w: *const Body, h: Array, blocks: ?Array, bank: ?[2]Array, open: ?*Open, tree_ctx: ?TreeCtx) !?layers.Post {
     const g = c.g;
     const cfg = &w.cfg;
     if (!runs(g, L, cfg, h)) return null;
@@ -2757,15 +2782,23 @@ pub fn visit(c: *block.Ctx, L: *const Layer, w: *const Body, h: Array, blocks: ?
     const one = c.rows == 1 and !batch;
     // Past `long_one_min_keys`, avoid allocating/streaming `[1, H, 1, keys]` bias on global NAX decode: `attendSlots`
     // handles both dense and quantized caches in place with compact `R`-wide bias.
-    const long_one = one and open == null and L.global and keysSeen(L, cfg, total) >= long_one_min_keys and @import("../../mlx/device.zig").naxAvailable();
-    const tree_parent: ?Array = if (open) |o| (if (o.tree) |t| t.parent else null) else null;
-    const p = (try prepWithConsts(g, L, cfg, &w.consts, &f.proj, f.dyn, st, if (one and !long_one and L.global) layers.stepTau(cfg, total) else 1.0, if (one and !long_one) keysSeen(L, cfg, total) else 0, tree_parent, open == null and !batch and !long_one)) orelse return null;
-    const fuse = one and !long_one and open == null and oFormat(&L.o, ops.dtype(h)) != null;
-    const read = if (batch or long_one) try attendSlots(c, L, cfg, &w.consts, &p, f.proj[3]) else try attend(c, L, cfg, &w.consts, &p, f.proj[3], open, fuse);
+    const long_one = one and open == null and tree_ctx == null and L.global and keysSeen(L, cfg, total) >= long_one_min_keys and @import("../../mlx/device.zig").naxAvailable();
+    const tree_parent: ?Array = if (open) |o| (if (o.tree) |t| t.parent else null) else if (tree_ctx) |t| t.parent else null;
+    const p = (try prepWithConsts(g, L, cfg, &w.consts, &f.proj, f.dyn, st, if (one and !long_one and L.global) layers.stepTau(cfg, total) else 1.0, if (one and !long_one) keysSeen(L, cfg, total) else 0, tree_parent, open == null and tree_ctx == null and !c.bidirectional and !batch and !long_one)) orelse return null;
+    const fuse = one and !long_one and open == null and tree_ctx == null and oFormat(&L.o, ops.dtype(h)) != null;
+    const read = if (batch or long_one) try attendSlots(c, L, cfg, &w.consts, &p, f.proj[3]) else try attend(c, L, cfg, &w.consts, &p, f.proj[3], open, tree_ctx, fuse);
     const m = try midWith(g, L, w, read, if (fuse) p.gate else null, h, f.normed, blocks, st, f.messages, tree_parent);
-    const t = try expertsWithConsts(g, L, cfg, &w.consts, &m, f.proj[4], f.proj[5], st, open);
+    var local_open: Open = .{ .g = g, .tree = tree_ctx };
+    const expert_open: ?*Open = open orelse if (tree_ctx != null) &local_open else null;
+    const t = try expertsWithConsts(g, L, cfg, &w.consts, &m, f.proj[4], f.proj[5], st, expert_open);
     if (open == null) {
-        if (batch) try slot_state.put(c, .conv, t.state) else try kv.setState(c, .conv, t.state);
+        if (tree_ctx != null) {
+            try kv.setState(c, .conv_input, local_open.window);
+        } else if (batch) {
+            try slot_state.put(c, .conv, t.state);
+        } else {
+            try kv.setState(c, .conv, t.state);
+        }
     }
     return .{ .h = t.h, .blocks = m.blocks };
 }

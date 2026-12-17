@@ -293,6 +293,7 @@ pub const Spec = struct {
 pub const Model = struct {
     pub const batches_decode = true;
     pub const prompt_last_row = true;
+    pub const serves_bidirectional = true;
 
     pub const Weights = struct {
         embed: b.embed.TableEmbed.Weights,
@@ -308,7 +309,12 @@ pub const Model = struct {
     pub fn forward(w: *const Weights, shared: *const block.Shared, g: *ops.Graph, ids: ops.Array, run: run_mod.Run) !run_mod.Out {
         var c = run.ctx(g, shared);
         // The embedding is normed before the media rows land on it, as mlx-lm's `embed_inputs`.
-        const h = try run.input(g, try g.rmsNorm(try b.embed.TableEmbed.forward(&w.embed, &c, ids), w.embed_norm, w.body.cfg.rms_norm_eps), ids);
+        // Soft draft embeddings (`run.embeds`, from raw table rows) receive the same `embed_norm`.
+        const h = if (run.embeds.ctx != null) blk: {
+            const emb_dt = ops.dtype(w.embed_norm);
+            const emb_in = if (ops.dtype(run.embeds) == emb_dt) run.embeds else try g.astype(run.embeds, emb_dt);
+            break :blk try g.rmsNorm(emb_in, w.embed_norm, w.body.cfg.rms_norm_eps);
+        } else try run.input(g, try g.rmsNorm(try b.embed.TableEmbed.forward(&w.embed, &c, ids), w.embed_norm, w.body.cfg.rms_norm_eps), ids);
         if (run.slots == 1) return sequence(w, shared, g, h, run);
         // A verify of several slots' blocks: all their rows as one sequence, each slot's behind its own cache and state.
         if (run.rows > 1 and w.spec != null and w.spec.?.opens != null) return sequence(w, shared, g, try g.reshape(h, &.{ 1, run.slots * run.rows, -1 }), run);
@@ -358,7 +364,41 @@ pub const Model = struct {
 
         const visits = cfg.visits();
         const lc = cfg.loopcd;
-        const spec: ?*Spec = if (batched) null else w.spec;
+        const spec: ?*Spec = if (batched or run.bidirectional) null else w.spec;
+        // SoloSpec Sec. 7: a bidirectional adapted draft runs the looped core once using the verifier's
+        // last-loop KV/conv caches, while unadapted verification (`lora_idx == 0`) runs all passes bit-exact.
+        const single_loop = run.bidirectional and w.body.lora_idx != 0 and cfg.core() > 0 and cfg.passes > 1;
+        var tree_depths: [64]i32 = undefined;
+        var tree_masks: [64]u32 = undefined;
+        var tree_ctx: ?kernels.TreeCtx = null;
+        if (c.tree) |tr| {
+            const w_rows: usize = @intCast(run.rows);
+            if (batched or grouped or w_rows < 2 or w_rows > 32) return error.SpecTreeUnsupported;
+            try ops.eval(tr.table);
+            const tbl = mlx.mlx_array_data_int32(tr.table) orelse return error.SpecTreeUnsupported;
+            var par_buf: [64]i32 = undefined;
+            var meta_buf: [128]i32 = undefined;
+            for (0..w_rows) |r| {
+                const par = tbl[r];
+                par_buf[r] = par;
+                if (r == 0) {
+                    tree_depths[0] = 0;
+                    tree_masks[0] = 1;
+                } else {
+                    const pu: usize = @intCast(par);
+                    tree_depths[r] = tree_depths[pu] + 1;
+                    tree_masks[r] = tree_masks[pu] | (@as(u32, 1) << @intCast(r));
+                }
+                meta_buf[r * 2] = tree_depths[r];
+                meta_buf[r * 2 + 1] = @bitCast(tree_masks[r]);
+            }
+            tree_ctx = .{
+                .parent = try g.fromSlice(i32, par_buf[0..w_rows], &.{ 1, @intCast(w_rows) }),
+                .meta = try g.fromSlice(i32, meta_buf[0 .. w_rows * 2], &.{ @intCast(w_rows), 2 }),
+                .depths = tree_depths[0..w_rows],
+                .masks = tree_masks[0..w_rows],
+            };
+        }
         var taps: [config.max_taps]ops.Array = undefined;
         // LoopCD reference state captured at the end of pass `lc.ref_pass - 1`.
         var ref_h: ops.Array = .{};
@@ -366,7 +406,8 @@ pub const Model = struct {
         var ref_blocks: ?ops.Array = null;
         for (0..visits) |v| {
             const at = cfg.visit(@intCast(v));
-            if (cfg.core() > 0 and at.layer == cfg.core_start) {
+            if (single_loop and at.layer >= cfg.core_start and at.layer < cfg.core_end and at.pass < cfg.passes - 1) continue;
+            if (!single_loop and cfg.core() > 0 and at.layer == cfg.core_start) {
                 if (at.pass == 0) {
                     loop_in = h;
                     loop_stack = blocks;
@@ -399,11 +440,11 @@ pub const Model = struct {
             c.g = &lg;
             c.layer = @intCast(v);
             const L = &w.body.layers[at.layer];
-            const messaged = at.pass > 0;
+            const messaged = !single_loop and at.pass > 0;
             const open: ?*kernels.Open = if (spec) |sp| (if (sp.opens) |o| &o[v] else null) else null;
-            const stepped: ?layers.Post = try kernels.visit(&c, L, &w.body, h, blocks, if (messaged) .{ bank, bank_partial } else null, open);
-            // A verify's rows must not reach the caches, nor batched slots the one-sequence chain.
-            if (stepped == null and (open != null or batched)) return error.Inkling2KernelVisit;
+            const stepped: ?layers.Post = try kernels.visit(&c, L, &w.body, h, blocks, if (messaged) .{ bank, bank_partial } else null, open, tree_ctx);
+            // A verify's rows must not reach the caches, nor batched slots or tree verify the op-chain fallback.
+            if (stepped == null and (open != null or batched or tree_ctx != null)) return error.Inkling2KernelVisit;
             const out = stepped orelse try layers.layerForward(L, &w.body, &c, h, blocks, if (messaged) try layers.messagesFor(&lg, L, bank, bank_partial) else null);
             c.g = g;
             const old = h;
@@ -416,7 +457,7 @@ pub const Model = struct {
             }
             if (old.ctx != loop_in.ctx) g.drop(old);
             try run.capture(g, @intCast(v), h);
-            if (cfg.core() > 0 and lc.mode != .off and at.layer == cfg.core_end - 1) {
+            if (!single_loop and cfg.core() > 0 and lc.mode != .off and at.layer == cfg.core_end - 1) {
                 if (at.pass == lc.ref_pass - 1) {
                     ref_h = try g.keep(h);
                     if (lc.mode == .hidden) {
@@ -489,7 +530,7 @@ pub const Model = struct {
         }
         if (batched) final = try g.reshape(final, &.{ run.slots, 1, -1 });
         var res = try run.finish(g, &c, final, layers.Head, &w.head);
-        if (cfg.usesRefCoda()) {
+        if (!single_loop and cfg.usesRefCoda()) {
             // LoopCD-Logits / Adaptive: advance the reference branch's own coda caches so prefill and decode stay exact.
             var rh = ref_h;
             var rblocks = ref_blocks;
@@ -503,7 +544,7 @@ pub const Model = struct {
                 c.layer = @intCast(v_ref);
                 const L = &w.body.layers[layer_idx];
                 const open: ?*kernels.Open = if (spec) |sp| (if (sp.opens) |o| &o[v_ref] else null) else null;
-                const stepped_ref: ?layers.Post = try kernels.visit(&c, L, &w.body, rh, rblocks, null, open);
+                const stepped_ref: ?layers.Post = try kernels.visit(&c, L, &w.body, rh, rblocks, null, open, null);
                 if (stepped_ref == null and (open != null or batched)) return error.Inkling2KernelVisit;
                 const post = stepped_ref orelse try layers.layerForward(L, &w.body, &c, rh, rblocks, null);
                 c.g = g;
@@ -587,8 +628,20 @@ pub const table = abi.ModelTable{
     .cache = &.{ .layout = config.layout, .kv_attn_auto_crossover = &kvAttnAutoCrossover },
     .weights = &.{},
     .media = &.{ .tower = &media.tower, .prepare = &media.prepare },
-    .spec = &.{ .native_drafter = &.{ .step = &draftStep, .verify = &draftVerify, .finish = &draftFinish, .active = &draftActive, .verify_group = &draftVerifyGroup, .finish_group = &draftFinishGroup, .group_width = &draftGroupWidth, .step_group = &draftStepGroup } },
+    .spec = &.{
+        .trunk_weight = &trunkWeight,
+        .native_drafter = &.{ .step = &draftStep, .verify = &draftVerify, .finish = &draftFinish, .active = &draftActive, .verify_group = &draftVerifyGroup, .finish_group = &draftFinishGroup, .group_width = &draftGroupWidth, .step_group = &draftStepGroup },
+    },
 };
+
+fn trunkWeight(mp: *anyopaque, which: abi.TrunkWeight, out: *@import("../../abi/quant.zig").Weight) callconv(.c) abi.Verdict {
+    const m: *Loaded = @ptrCast(@alignCast(mp));
+    b.trunk_weight.trunkWeight(switch (which) {
+        .embed => &m.base.weights.embed.table,
+        .head => &m.base.weights.head.lin,
+    }, out);
+    return .ok;
+}
 
 fn releaseSlot(mp: *anyopaque, slot: u32) callconv(.c) void {
     const m: *Loaded = @ptrCast(@alignCast(mp));
@@ -1754,6 +1807,7 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
         } else null;
         m.base.weights.body.lora_idx = found orelse return .{ .code = .failed, .why = abi.Str.of("Inkling2LoraUnknownAdapter") };
     } else m.base.weights.body.lora_idx = 0;
+    defer m.base.weights.body.lora_idx = 0;
     if (f.slots.len == 1) {
         const slot = f.slots.slice()[0];
         const from: u32 = if (f.size >= @offsetOf(abi.Forward, "adopt_len") + @sizeOf(u64)) f.adopt_slot else 0;
@@ -2204,43 +2258,56 @@ fn oqLeaf(comptime leaf: []const u8) []const u8 {
 /// load for per-request refs. Every load is strict: an unmapped or half-served adapter refuses the load.
 fn loadLaunchAdapters(m: *Loaded, model_dir: []const u8) !void {
     const lv = lora_stack.launchFor(model_dir);
-    if (!lv.any()) return;
+    const da = lora_stack.draftAdapterFor(model_dir);
+    if (!lv.any() and da == null) return;
     m.lora = .{ .allocator = gpa };
     const io = std.Io.Threaded.global_single_threaded.io();
     if (lv.single) |s| {
         m.lora.folded = try loadAdapter(io, s.path, s.scale);
     }
-    if (lv.modules.len > 0) {
-        var mods: []layers.LoraSet.Runtime = &.{};
+    const extra_draft: usize = if (da != null) 1 else 0;
+    const total_rt = lv.modules.len + extra_draft;
+    if (total_rt > lora_stack.MAX_LORAS) return error.Inkling2TooManyLoras;
+    if (total_rt > 0) {
+        const mods = try gpa.alloc(layers.LoraSet.Runtime, total_rt);
+        var loaded: usize = 0;
         errdefer {
-            for (mods) |*rt| {
+            for (mods[0..loaded]) |*rt| {
                 gpa.free(rt.adapter.name);
                 rt.adapter.file.deinit();
             }
-            if (mods.len > 0) gpa.free(mods);
+            gpa.free(mods);
         }
-        mods = try gpa.alloc(layers.LoraSet.Runtime, lv.modules.len);
-        for (lv.modules, 0..) |mod, i| {
-            mods[i] = .{
+        for (lv.modules) |mod| {
+            mods[loaded] = .{
                 .id = if (mod.id != 0) mod.id else lora_stack.serverAdapterId(mod.alias),
                 .adapter = try loadAdapter(io, mod.path, mod.scale),
             };
+            loaded += 1;
+        }
+        if (da) |draft_ad| {
+            mods[loaded] = .{
+                .id = draft_ad.id,
+                .adapter = try loadAdapter(io, draft_ad.path, null),
+            };
+            loaded += 1;
         }
         m.lora.runtime = mods;
     }
-    // Identity for `/props` and `/v1/models` (name + digest, never a path); the names stay for the
-    // process's life, bounded by `MAX_LORAS`.
-    var metas = try gpa.alloc(lora_stack.AdapterMeta, 1 + m.lora.runtime.len);
-    var n: usize = 0;
-    if (m.lora.folded) |*f| {
-        metas[n] = .{ .alias = "", .name = gpa.dupe(u8, f.name) catch f.name, .scale = f.scale, .folded = true, .digest = f.digest };
-        n += 1;
+    if (lv.any()) {
+        // Identity for `/props` and `/v1/models` (name + digest, never a path); internal draft adapters stay private.
+        var metas = try gpa.alloc(lora_stack.AdapterMeta, 1 + lv.modules.len);
+        var n: usize = 0;
+        if (m.lora.folded) |*f| {
+            metas[n] = .{ .alias = "", .name = gpa.dupe(u8, f.name) catch f.name, .scale = f.scale, .folded = true, .digest = f.digest };
+            n += 1;
+        }
+        for (m.lora.runtime[0..lv.modules.len], lv.modules) |*rt, mod| {
+            metas[n] = .{ .alias = mod.alias, .name = gpa.dupe(u8, rt.adapter.name) catch rt.adapter.name, .scale = rt.adapter.scale, .folded = false, .digest = rt.adapter.digest };
+            n += 1;
+        }
+        lora_stack.publishProps(model_dir, metas[0..n]);
     }
-    for (m.lora.runtime, lv.modules[0..m.lora.runtime.len]) |*rt, mod| {
-        metas[n] = .{ .alias = mod.alias, .name = gpa.dupe(u8, rt.adapter.name) catch rt.adapter.name, .scale = rt.adapter.scale, .folded = false, .digest = rt.adapter.digest };
-        n += 1;
-    }
-    lora_stack.publishProps(model_dir, metas[0..n]);
 }
 
 fn loadAdapter(io: std.Io, path: []const u8, scale: ?f32) !lora_stack.LoadedAdapter {

@@ -561,6 +561,10 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         p.spec.native_stages = d.layers;
         p.spec.native_block = d.block;
     };
+    // SoloSpec tree verify: `ssmCommitTreePath` shifts 3 conv rows (kernel 4) and leaves ref coda untouched.
+    p.caps.spec_tree = c.sconv_kernel == 4 and c.loopcd.mode == .off;
+    // Packs without a native drafter expose trunk embed/head weights for engine-driven SoloSpec drafting.
+    if (p.spec.native_stages == 0) p.caps.dflash_capture = true;
     if (c.vision != null) p.placeholder_ids.image = int(field(root, "image_token_id")) orelse 200054;
     // The release thinks unless asked not to: its template's effort defaults to high (0.9).
     p.chat.thinking_default = .on;

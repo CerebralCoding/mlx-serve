@@ -4977,6 +4977,10 @@ fn writeAdapter(a: std.mem.Allocator, io: std.Io, tmp: *std.testing.TmpDir) !voi
 /// stream: on NAX, MLX's f32 matmul past one row is TF32, and on the random fixture that flips expert picks,
 /// so two GPU forwards of different arithmetic (a folded weight against a delta added after) are not comparable.
 fn openStaged(a: std.mem.Allocator, dir_path: []const u8) !conformance.Loaded {
+    return openStagedOn(a, dir_path, false);
+}
+
+fn openStagedOn(a: std.mem.Allocator, dir_path: []const u8, gpu: bool) !conformance.Loaded {
     const io = testing.io;
     var stale: [512]u8 = undefined;
     if (mlx.takeError(&stale)) |why| std.debug.print("[inkling2 lora] dropped an earlier test's MLX error ({s})\n", .{why});
@@ -4984,7 +4988,7 @@ fn openStaged(a: std.mem.Allocator, dir_path: []const u8) !conformance.Loaded {
         .name = plugin.plugin.name,
         .table = &plugin.table,
         .staged = undefined,
-        .stream = mlx.mlx_default_cpu_stream_new(),
+        .stream = if (gpu) mlx.mlx_default_gpu_stream_new() else mlx.mlx_default_cpu_stream_new(),
     };
     errdefer _ = mlx.mlx_stream_free(pack.stream);
     const cfg_json = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/config.json", .{dir_path}), a, .limited(1 << 20));
@@ -5979,5 +5983,265 @@ test "inkling2 depth stack: multi-pass forward bounds parent graph handles acros
         for (got) |v| try testing.expect(std.math.isFinite(v));
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(s.whole), std.mem.sliceAsBytes(got));
         try testing.expect(live_handles <= tc.max_handles);
+    }
+}
+
+/// Forward helper with explicit `mode`, `adapter_id`, and `bidirectional` flags.
+fn stepSolo(
+    a: std.mem.Allocator,
+    pack: *conformance.Loaded,
+    cache: *test_cache.TestCache,
+    tokens: []const u32,
+    pos: usize,
+    mode: abi.Mode,
+    adapter_id: u64,
+    bidirectional: bool,
+) ![]f32 {
+    var h = [_]abi.Handle{cache.handle()};
+    const slot = [_]u32{0};
+    const positions = [_]u32{@intCast(pos)};
+    var out: abi.ForwardOut = .{};
+    const v = pack.table.forward(pack.model, &.{
+        .mode = mode,
+        .logits = .all_rows,
+        .rows = @intCast(tokens.len),
+        .tokens = .of(tokens),
+        .slots = .of(&slot),
+        .positions = .of(&positions),
+        .caches = .of(&h),
+        .cache_ops = &test_cache.ops,
+        .adapter_id = adapter_id,
+        .bidirectional = bidirectional,
+    }, &out);
+    try testing.expect(v.isOk());
+    if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
+    return conformance.consumeF32(a, out.logits);
+}
+
+// Bar: runtime draft adapter attaches via `lora.draftAdapterFor`, stays off `/props`, toggles cleanly
+// via `Forward.adapter_id` with `defer` restore (bit-exact at 0), and refuses unknown ids.
+test "inkling2 solospec: runtime draft adapter toggles via Forward.adapter_id, stays private, bit-exact at 0" {
+    const solospec_mod = @import("../../engines/mlx/spec/solospec/solospec.zig");
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fx = try plugin.conformanceFixture(ar);
+    for (fx.files) |f| {
+        if (std.fs.path.dirname(f.name)) |d| try tmp.dir.createDirPath(io, d);
+        try tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = f.bytes });
+    }
+    try writeAdapter(ar, io, &tmp);
+    var pbuf: [1024]u8 = undefined;
+    const path = try ar.dupe(u8, pbuf[0..try tmp.dir.realPath(io, &pbuf)]);
+    const adapter_dir = try std.fmt.allocPrint(ar, "{s}/adapter", .{path});
+
+    defer lora_stack.setLaunch("", null, &.{});
+    defer lora_stack.clearDraftAdapter();
+    lora_stack.setLaunch("", null, &.{});
+    lora_stack.clearDraftAdapter();
+
+    var base = try openStaged(ar, path);
+    defer closeStaged(&base);
+    var base_cache = try test_cache.TestCache.init(a, base.parsed.shell.num_hidden_layers);
+    defer base_cache.deinit();
+    const base_logits = try stepSolo(a, &base, &base_cache, prompt[0..6], 0, .prefill, 0, false);
+    defer a.free(base_logits);
+
+    lora_stack.setDraftAdapter(path, solospec_mod.SOLOSPEC_ADAPTER_ID, adapter_dir);
+    var rt = try openStaged(ar, path);
+    defer closeStaged(&rt);
+    try testing.expect(rt.parsed.caps.lora);
+    try testing.expect(rt.parsed.caps.spec_tree);
+    try testing.expect(rt.parsed.caps.dflash_capture);
+    try testing.expectEqual(@as(usize, 0), lora_stack.propsFor(path).len);
+
+    // 1. adapter_id = 0 is bit-exact against unadapted base.
+    var c0 = try test_cache.TestCache.init(a, rt.parsed.shell.num_hidden_layers);
+    defer c0.deinit();
+    const got0 = try stepSolo(a, &rt, &c0, prompt[0..6], 0, .prefill, 0, false);
+    defer a.free(got0);
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(base_logits), std.mem.sliceAsBytes(got0));
+
+    // 2. adapter_id = SOLOSPEC_ADAPTER_ID applies runtime LoRA deltas.
+    var c1 = try test_cache.TestCache.init(a, rt.parsed.shell.num_hidden_layers);
+    defer c1.deinit();
+    const got1 = try stepSolo(a, &rt, &c1, prompt[0..6], 0, .prefill, solospec_mod.SOLOSPEC_ADAPTER_ID, false);
+    defer a.free(got1);
+    try testing.expect(maxAbsDiff(got0, got1) > 1e-4);
+
+    // 3. Subsequent adapter_id = 0 restores bit-exactness via defer cleanup.
+    var c2 = try test_cache.TestCache.init(a, rt.parsed.shell.num_hidden_layers);
+    defer c2.deinit();
+    const got2 = try stepSolo(a, &rt, &c2, prompt[0..6], 0, .prefill, 0, false);
+    defer a.free(got2);
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(base_logits), std.mem.sliceAsBytes(got2));
+
+    // 4. Unknown adapter_id refuses cleanly.
+    var c3 = try test_cache.TestCache.init(a, rt.parsed.shell.num_hidden_layers);
+    defer c3.deinit();
+    var h = [_]abi.Handle{c3.handle()};
+    const slot = [_]u32{0};
+    const pos = [_]u32{0};
+    var out: abi.ForwardOut = .{};
+    const bad = rt.table.forward(rt.model, &.{
+        .mode = .prefill,
+        .logits = .last_row,
+        .rows = 1,
+        .tokens = .of(prompt[0..1]),
+        .slots = .of(&slot),
+        .positions = .of(&pos),
+        .caches = .of(&h),
+        .cache_ops = &test_cache.ops,
+        .adapter_id = 999999,
+    }, &out);
+    try testing.expectEqual(.failed, bad.code);
+}
+
+// Bar: bidirectional `.verify` block over a cached prefix attends forward to later block tokens on
+// both CPU op-chain and Metal GPU kernels, while causal `.verify` leaves row 0 invariant.
+test "inkling2 solospec: bidirectional verify block after cached prefix attends both ways" {
+    const a = testing.allocator;
+    const blk_a = [_]u32{ 7, 8, 9, 10 };
+    const blk_b = [_]u32{ 7, 8, 9, 25 };
+    for (streams()) |gpu| {
+        var s = try Setup.init(a, gpu);
+        defer s.deinit(a);
+        const nl = s.pack.parsed.shell.num_hidden_layers;
+
+        var ca = try test_cache.TestCache.init(a, nl);
+        defer ca.deinit();
+        var cb = try test_cache.TestCache.init(a, nl);
+        defer cb.deinit();
+        a.free(try stepSolo(a, &s.pack, &ca, prompt[0..6], 0, .prefill, 0, false));
+        a.free(try stepSolo(a, &s.pack, &cb, prompt[0..6], 0, .prefill, 0, false));
+        const caus_a = try stepSolo(a, &s.pack, &ca, &blk_a, 6, .verify, 0, false);
+        defer a.free(caus_a);
+        const caus_b = try stepSolo(a, &s.pack, &cb, &blk_b, 6, .verify, 0, false);
+        defer a.free(caus_b);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(caus_a[0..VOCAB]), std.mem.sliceAsBytes(caus_b[0..VOCAB]));
+
+        var ba = try test_cache.TestCache.init(a, nl);
+        defer ba.deinit();
+        var bb = try test_cache.TestCache.init(a, nl);
+        defer bb.deinit();
+        a.free(try stepSolo(a, &s.pack, &ba, prompt[0..6], 0, .prefill, 0, false));
+        a.free(try stepSolo(a, &s.pack, &bb, prompt[0..6], 0, .prefill, 0, false));
+        const bidir_a = try stepSolo(a, &s.pack, &ba, &blk_a, 6, .verify, 0, true);
+        defer a.free(bidir_a);
+        const bidir_b = try stepSolo(a, &s.pack, &bb, &blk_b, 6, .verify, 0, true);
+        defer a.free(bidir_b);
+        try testing.expect(maxAbsDiff(bidir_a[0..VOCAB], bidir_b[0..VOCAB]) > 1e-3);
+    }
+}
+
+// Bar: SoloSpec Sec. 7 single-loop draft (`bidirectional && adapter_id != 0`) runs the looped core once
+// reading only the verifier's last-loop KV/conv cache entries (pass 0..1 entries untouched and unread),
+// while unadapted verify (`adapter_id == 0`) still runs all 3 loops bit-exact.
+test "inkling2 solospec: bidirectional draft runs 1-loop core on verifier last-loop state while verify runs 3 loops bit-exact" {
+    const solospec_mod = @import("../../engines/mlx/spec/solospec/solospec.zig");
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fx = try plugin.conformanceFixture(ar);
+    for (fx.files) |f| {
+        if (std.fs.path.dirname(f.name)) |d| try tmp.dir.createDirPath(io, d);
+        try tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = f.bytes });
+    }
+    try writeAdapter(ar, io, &tmp);
+    var pbuf: [1024]u8 = undefined;
+    const path = try ar.dupe(u8, pbuf[0..try tmp.dir.realPath(io, &pbuf)]);
+    const adapter_dir = try std.fmt.allocPrint(ar, "{s}/adapter", .{path});
+
+    defer lora_stack.setLaunch("", null, &.{});
+    defer lora_stack.clearDraftAdapter();
+    lora_stack.setLaunch("", null, &.{});
+
+    const block_toks = [_]u32{ 12, 13, 14, 15 };
+    const zeroRange = struct {
+        fn run(cache: *test_cache.TestCache, lo: usize, hi: usize, st: mlx.mlx_stream) !void {
+            for (lo..hi) |v| {
+                const l = &cache.layers[v];
+                inline for (.{ &l.k, &l.v, &l.conv }) |arr| {
+                    if (arr.ctx != null) {
+                        const sh = ops.shape(arr.*);
+                        var z = mlx.mlx_array_new();
+                        try mlx.check(mlx.mlx_zeros(&z, sh.ptr, sh.len, ops.dtype(arr.*), st));
+                        _ = mlx.mlx_array_free(arr.*);
+                        arr.* = z;
+                    }
+                }
+            }
+        }
+    }.run;
+
+    for (streams()) |gpu| {
+        lora_stack.clearDraftAdapter();
+        var base = try openStagedOn(ar, path, gpu);
+        defer closeStaged(&base);
+
+        lora_stack.setDraftAdapter(path, solospec_mod.SOLOSPEC_ADAPTER_ID, adapter_dir);
+        var rt = try openStagedOn(ar, path, gpu);
+        defer closeStaged(&rt);
+
+        const cfg = @import("config.zig").of(&rt.parsed);
+        const nl = rt.parsed.shell.num_hidden_layers;
+        const core_start: usize = cfg.core_start;
+        const last_pass_lo: usize = cfg.core_start + (cfg.passes - 1) * cfg.core();
+        const last_pass_hi: usize = cfg.core_start + cfg.passes * cfg.core();
+
+        // 1. Clean 1-loop bidirectional draft after 3-loop prefill: pass 0..1 caches stay at 8 rows, pass 2 advances to 12.
+        var c_clean = try test_cache.TestCache.init(a, nl);
+        defer c_clean.deinit();
+        a.free(try stepSolo(a, &rt, &c_clean, prompt[0..8], 0, .prefill, 0, false));
+        const draft_clean = try stepSolo(a, &rt, &c_clean, &block_toks, 8, .verify, solospec_mod.SOLOSPEC_ADAPTER_ID, true);
+        defer a.free(draft_clean);
+        for (core_start..last_pass_lo) |v| try testing.expectEqual(@as(u64, 8), c_clean.layers[v].rows);
+        for (last_pass_lo..last_pass_hi) |v| try testing.expectEqual(@as(u64, 12), c_clean.layers[v].rows);
+
+        // 2. Zeroing pass 0..1 KV/conv caches leaves 1-loop draft output BIT-IDENTICAL.
+        var c_zearly = try test_cache.TestCache.init(a, nl);
+        defer c_zearly.deinit();
+        a.free(try stepSolo(a, &rt, &c_zearly, prompt[0..8], 0, .prefill, 0, false));
+        try zeroRange(&c_zearly, core_start, last_pass_lo, rt.stream);
+        const draft_zearly = try stepSolo(a, &rt, &c_zearly, &block_toks, 8, .verify, solospec_mod.SOLOSPEC_ADAPTER_ID, true);
+        defer a.free(draft_zearly);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(draft_clean), std.mem.sliceAsBytes(draft_zearly));
+
+        // 3. Zeroing pass 2 (last-loop) KV/conv caches MOVES the 1-loop draft output.
+        var c_zlast = try test_cache.TestCache.init(a, nl);
+        defer c_zlast.deinit();
+        a.free(try stepSolo(a, &rt, &c_zlast, prompt[0..8], 0, .prefill, 0, false));
+        try zeroRange(&c_zlast, last_pass_lo, last_pass_hi, rt.stream);
+        const draft_zlast = try stepSolo(a, &rt, &c_zlast, &block_toks, 8, .verify, solospec_mod.SOLOSPEC_ADAPTER_ID, true);
+        defer a.free(draft_zlast);
+        try testing.expect(maxAbsDiff(draft_clean, draft_zlast) > 1e-3);
+
+        // 4. Causal adapted forward (`bidirectional = false, adapter_id != 0`) still runs all 3 loops.
+        var c_caus_ad = try test_cache.TestCache.init(a, nl);
+        defer c_caus_ad.deinit();
+        a.free(try stepSolo(a, &rt, &c_caus_ad, prompt[0..8], 0, .prefill, 0, false));
+        a.free(try stepSolo(a, &rt, &c_caus_ad, &block_toks, 8, .verify, solospec_mod.SOLOSPEC_ADAPTER_ID, false));
+        for (core_start..last_pass_hi) |v| try testing.expectEqual(@as(u64, 12), c_caus_ad.layers[v].rows);
+
+        // 5. Verification (`adapter_id = 0, bidirectional = false`) runs all 3 loops bit-exact vs unadapted base.
+        var c_base = try test_cache.TestCache.init(a, nl);
+        defer c_base.deinit();
+        var c_ver = try test_cache.TestCache.init(a, nl);
+        defer c_ver.deinit();
+        a.free(try stepSolo(a, &base, &c_base, prompt[0..8], 0, .prefill, 0, false));
+        a.free(try stepSolo(a, &rt, &c_ver, prompt[0..8], 0, .prefill, 0, false));
+        const ver_base = try stepSolo(a, &base, &c_base, &block_toks, 8, .verify, 0, false);
+        defer a.free(ver_base);
+        const ver_rt = try stepSolo(a, &rt, &c_ver, &block_toks, 8, .verify, 0, false);
+        defer a.free(ver_rt);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ver_base), std.mem.sliceAsBytes(ver_rt));
     }
 }

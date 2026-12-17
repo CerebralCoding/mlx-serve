@@ -113,7 +113,21 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
 
     // The RADIO tower is the engine's; its image and video rows splice at `<image>`, a tokenizer id the engine reads.
     const radio = hasRadioVision(root);
-    var p: abi.Parsed = .{ .caps = .{ .batches_decode = batches_decode, .moe = c.moe.experts > 0, .exact_resumed = true, .dflash_capture = true, .exact_drafted = true, .images = radio, .video = radio } };
+    var has_mamba = false;
+    for (c.layers[0..c.num_hidden_layers]) |lk| {
+        if (lk == .mamba2) has_mamba = true;
+    }
+    var p: abi.Parsed = .{ .caps = .{
+        .batches_decode = batches_decode,
+        .moe = c.moe.experts > 0,
+        .exact_resumed = true,
+        .dflash_capture = true,
+        .exact_drafted = true,
+        .spec_tree = !has_mamba or c.mamba.kernel == 4,
+        .lora = true,
+        .images = radio,
+        .video = radio,
+    } };
     const s = &p.shell;
     s.* = .{
         .vocab_size = c.vocab_size,

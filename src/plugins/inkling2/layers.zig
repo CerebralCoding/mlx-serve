@@ -526,7 +526,7 @@ pub fn attend(c: *Ctx, L: *const Layer, w: *const Body, p: *const Pre) !Array {
         const mask = try g.astype(try g.reshape(bias, &.{ 1, heads, 1, kv_len }), dt);
         const sinks = try g.reshape(p.sinks, &.{heads});
         attn = (try packedRead(g, view, q, mask, sinks, scale)) orelse try sdpaSinks(g, q, dv.k, dv.v, scale, "array", mask, sinks, false);
-    } else attn = try wideRead(g, L, cfg, p, dv.k, dv.v, offset);
+    } else attn = try wideReadWith(g, L, cfg, p, dv.k, dv.v, offset, c.bidirectional);
     const flat = try g.astype(try g.reshape(attn, &.{ 1, s, heads * hd }), .float32);
     return g.astype(try g.mul(flat, p.gate), dt);
 }
@@ -535,24 +535,88 @@ pub fn attend(c: *Ctx, L: *const Layer, w: *const Body, p: *const Pre) !Array {
 /// an op chain: the relative bias folded into one additive mask with the causal band, a zero key and value whose
 /// mask entry is each row's sink. `offset` is the first row's position.
 pub fn wideRead(g: *Graph, L: *const Layer, cfg: *const Config, p: *const Pre, k: Array, v: Array, offset: c_int) !Array {
-    const s = ops.shape(p.q)[1];
+    return wideReadWith(g, L, cfg, p, k, v, offset, false);
+}
+
+pub fn wideReadWith(g: *Graph, L: *const Layer, cfg: *const Config, p: *const Pre, k: Array, v: Array, offset: c_int, bidirectional: bool) !Array {
+    return wideReadParts(g, L, cfg, p.q, p.rel, p.sinks, k, v, offset, bidirectional);
+}
+
+pub fn wideReadParts(g: *Graph, L: *const Layer, cfg: *const Config, q_in: Array, rel_states: Array, sinks: Array, k: Array, v: Array, offset: c_int, bidirectional: bool) !Array {
+    const s = ops.shape(q_in)[1];
     const heads: c_int = @intCast(cfg.num_attention_heads);
     const hd: c_int = @intCast(cfg.head_dim);
     const dt = ops.dtype(k);
     const kv_len = ops.shape(k)[2];
     const kv_start = offset + s - kv_len;
     const perm = [_]c_int{ 0, 2, 1, 3 };
-    var q = try g.transpose(p.q, &perm);
+    var q = try g.transpose(q_in, &perm);
     // The relative bias where a key is visible, a large negative elsewhere.
-    const bias = try g.adopt(try rel.inklingRelBias(g.s, p.rel, L.rel_proj, offset, kv_len, kv_start));
-    var mask = try g.adopt(try rel.inklingCombineMask(g.s, bias, offset, kv_len, kv_start, if (L.global) null else @intCast(cfg.sliding_window)));
+    const bias = try g.adopt(try rel.inklingRelBias(g.s, rel_states, L.rel_proj, offset, kv_len, kv_start));
+    const win: ?c_int = if (L.global) null else @intCast(cfg.sliding_window);
+    var mask = try g.adopt(if (bidirectional)
+        try rel.inklingCombineMaskBidir(g.s, bias, offset, kv_len, kv_start, win)
+    else
+        try rel.inklingCombineMask(g.s, bias, offset, kv_len, kv_start, win));
     if (L.global and offset + s > @as(c_int, @intCast(cfg.log_n_floor))) {
         const tau = try g.adopt(try rel.inklingLogScaleTau(g.s, offset, s, cfg.log_n_floor, cfg.log_alpha));
         q = try g.astype(try g.mul(try g.astype(q, .float32), tau), dt);
         mask = try g.mul(mask, tau);
     }
     const kv_heads: c_int = @intCast(cfg.num_key_value_heads);
-    const sink_col = try g.reshape(try g.transpose(try g.astype(p.sinks, .float32), &.{ 0, 2, 1 }), &.{ 1, heads, s, 1 });
+    const sink_col = try g.reshape(try g.transpose(try g.astype(sinks, .float32), &.{ 0, 2, 1 }), &.{ 1, heads, s, 1 });
+    const zero = try g.zeros(&.{ 1, kv_heads, 1, hd }, dt);
+    const m = try g.astype(try g.concat(&.{ mask, sink_col }, 3), dt);
+    const attn = try g.sdpa(q, try g.concat(&.{ k, zero }, 2), try g.concat(&.{ v, try g.astype(zero, ops.dtype(v)) }, 2), 1.0 / @sqrt(@as(f32, @floatFromInt(hd))), .{ .array = m });
+    return g.transpose(attn, &perm);
+}
+
+/// Op-chain tree verify attention `[1, W, H, hd]` for tree widths past `kernels.open_rows` (W = 17..32) or
+/// non-kernel fallbacks: matches `relsplit_lanes.metal`'s tree depths, ancestor bitmasks and global log-scaling.
+pub fn wideReadTree(
+    g: *Graph,
+    L: *const Layer,
+    cfg: *const Config,
+    q_in: Array,
+    rel_states: Array,
+    sinks: Array,
+    cached_k: Array,
+    cached_v: Array,
+    own_k: Array,
+    own_v: Array,
+    offset: c_int,
+    depths: []const i32,
+    masks: []const u32,
+) !Array {
+    const w_len: c_int = @intCast(depths.len);
+    const heads: c_int = @intCast(cfg.num_attention_heads);
+    const hd: c_int = @intCast(cfg.head_dim);
+    const dt = ops.dtype(own_k);
+    const span: c_int = if (L.global) 0 else @intCast(cfg.sliding_window);
+    const keys_cached = ops.shape(cached_k)[2];
+    const from = if (span > 0) @max(0, keys_cached - (span - 1)) else 0;
+    const ck = if (from > 0) try g.sliceAxis(cached_k, 2, from, keys_cached) else cached_k;
+    const cv = if (from > 0) try g.sliceAxis(cached_v, 2, from, keys_cached) else cached_v;
+    const c_len = keys_cached - from;
+    const kv_start = offset - c_len;
+    const k = if (c_len > 0) try g.concat(&.{ ck, own_k }, 2) else own_k;
+    const v = if (c_len > 0) try g.concat(&.{ cv, own_v }, 2) else own_v;
+
+    const perm = [_]c_int{ 0, 2, 1, 3 };
+    var q = try g.transpose(q_in, &perm);
+    const win: ?c_int = if (L.global) null else @intCast(cfg.sliding_window);
+    var mask = try g.adopt(try rel.inklingTreeMask(g.s, rel_states, L.rel_proj, offset, c_len, kv_start, win, depths, masks));
+    if (L.global) {
+        var max_d: c_int = 0;
+        for (depths) |d| max_d = @max(max_d, d);
+        if (offset + max_d + 1 > @as(c_int, @intCast(cfg.log_n_floor))) {
+            const tau = try g.adopt(try rel.inklingLogScaleTauTree(g.s, offset, depths, cfg.log_n_floor, cfg.log_alpha));
+            q = try g.astype(try g.mul(try g.astype(q, .float32), tau), dt);
+            mask = try g.mul(mask, tau);
+        }
+    }
+    const kv_heads: c_int = @intCast(cfg.num_key_value_heads);
+    const sink_col = try g.reshape(try g.transpose(try g.astype(sinks, .float32), &.{ 0, 2, 1 }), &.{ 1, heads, w_len, 1 });
     const zero = try g.zeros(&.{ 1, kv_heads, 1, hd }, dt);
     const m = try g.astype(try g.concat(&.{ mask, sink_col }, 3), dt);
     const attn = try g.sdpa(q, try g.concat(&.{ k, zero }, 2), try g.concat(&.{ v, try g.astype(zero, ops.dtype(v)) }, 2), 1.0 / @sqrt(@as(f32, @floatFromInt(hd))), .{ .array = m });

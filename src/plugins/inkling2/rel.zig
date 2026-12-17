@@ -96,6 +96,16 @@ pub fn inklingRelBias(s: mlx.mlx_stream, rel_states: mlx.mlx_array, proj: mlx.ml
 /// NEG_INF — built with where, never indicator × -inf). Returns f32
 /// [.., Lq, kv_len] broadcastable against the bias shape.
 pub fn inklingCombineMask(s: mlx.mlx_stream, bias: mlx.mlx_array, q_start: c_int, kv_len: c_int, kv_start: c_int, window: ?c_int) !mlx.mlx_array {
+    return combineMask(s, bias, q_start, kv_len, kv_start, window, false);
+}
+
+/// Bidirectional variant of `inklingCombineMask`: queries at `[q_start .. q_start + Lq)` attend both to
+/// the causal prefix (respecting `window` if sliding) and bidirectionally to every key in `[q_start ..)`.
+pub fn inklingCombineMaskBidir(s: mlx.mlx_stream, bias: mlx.mlx_array, q_start: c_int, kv_len: c_int, kv_start: c_int, window: ?c_int) !mlx.mlx_array {
+    return combineMask(s, bias, q_start, kv_len, kv_start, window, true);
+}
+
+fn combineMask(s: mlx.mlx_stream, bias: mlx.mlx_array, q_start: c_int, kv_len: c_int, kv_start: c_int, window: ?c_int, bidirectional: bool) !mlx.mlx_array {
     const b_shape = mlx.getShape(bias); // [B, H, Lq, kv_len]
     const lq = b_shape[2];
     var q_pos = mlx.mlx_array_new();
@@ -116,6 +126,17 @@ pub fn inklingCombineMask(s: mlx.mlx_stream, bias: mlx.mlx_array, q_start: c_int
     var allowed = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(allowed);
     try mlx.check(mlx.mlx_greater_equal(&allowed, distance, zero_i, s));
+    if (bidirectional) {
+        const qstart_i = mlx.mlx_array_new_int(q_start);
+        defer _ = mlx.mlx_array_free(qstart_i);
+        var in_block = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(in_block);
+        try mlx.check(mlx.mlx_greater_equal(&in_block, kv_pos, qstart_i, s));
+        var or_allowed = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_logical_or(&or_allowed, allowed, in_block, s));
+        _ = mlx.mlx_array_free(allowed);
+        allowed = or_allowed;
+    }
     if (window) |w| {
         const w_i = mlx.mlx_array_new_int(w);
         defer _ = mlx.mlx_array_free(w_i);
@@ -136,6 +157,170 @@ pub fn inklingCombineMask(s: mlx.mlx_stream, bias: mlx.mlx_array, q_start: c_int
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_where(&out, allowed4, bias, neg_inf, s));
+    return out;
+}
+
+/// Tree-structured relative-logit bias folded with ancestor visibility and sliding window:
+/// `cached` prefix keys at `[kv_start .. kv_start + cached)` followed by `W` tree keys with depths
+/// `depths[0..W]` and ancestor bitmasks `masks[0..W]`. Returns f32 `[B, H, W, cached + W]`.
+pub fn inklingTreeMask(
+    s: mlx.mlx_stream,
+    rel_states: mlx.mlx_array,
+    proj: mlx.mlx_array,
+    q_start: c_int,
+    cached: c_int,
+    kv_start: c_int,
+    window: ?c_int,
+    depths: []const i32,
+    masks: []const u32,
+) !mlx.mlx_array {
+    const rs_shape = mlx.getShape(rel_states); // [B, W, H, d_rel]
+    const batch = rs_shape[0];
+    const w_len: c_int = @intCast(depths.len);
+    const heads = rs_shape[2];
+    const extent = mlx.getShape(proj)[1];
+    const kv_len = cached + w_len;
+
+    var rs32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(rs32);
+    try mlx.check(mlx.mlx_astype(&rs32, rel_states, .float32, s));
+    var proj32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(proj32);
+    try mlx.check(mlx.mlx_astype(&proj32, proj, .float32, s));
+
+    var rel_logits = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(rel_logits);
+    try mlx.check(mlx.mlx_matmul(&rel_logits, rs32, proj32, s));
+    var rel_t = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(rel_t);
+    try mlx.check(mlx.mlx_transpose_axes(&rel_t, rel_logits, &[_]c_int{ 0, 2, 1, 3 }, 4, s));
+
+    // q_pos[r] = q_start + depths[r]; k_pos[0..cached] = kv_start + j, k_pos[cached + c] = q_start + depths[c].
+    var q_pos_buf: [64]i32 = undefined;
+    for (depths, 0..) |d, i| q_pos_buf[i] = q_start + d;
+    const q_col = mlx.mlx_array_new_data(&q_pos_buf, &[_]c_int{ w_len, 1 }, 2, .int32);
+    defer _ = mlx.mlx_array_free(q_col);
+
+    var k_pos = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k_pos);
+    const k_tree = mlx.mlx_array_new_data(&q_pos_buf, &[_]c_int{w_len}, 1, .int32);
+    defer _ = mlx.mlx_array_free(k_tree);
+    if (cached > 0) {
+        var k_pref = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k_pref);
+        try mlx.check(mlx.mlx_arange(&k_pref, @floatFromInt(kv_start), @floatFromInt(kv_start + cached), 1, .int32, s));
+        const kv_vec = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ k_pref, k_tree }, 2);
+        defer _ = mlx.mlx_vector_array_free(kv_vec);
+        try mlx.check(mlx.mlx_concatenate_axis(&k_pos, kv_vec, 0, s));
+    } else {
+        try mlx.check(mlx.mlx_copy(&k_pos, k_tree, s));
+    }
+
+    var distance = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(distance);
+    try mlx.check(mlx.mlx_subtract(&distance, q_col, k_pos, s));
+
+    const zero_i = mlx.mlx_array_new_int(0);
+    defer _ = mlx.mlx_array_free(zero_i);
+    const max_i = mlx.mlx_array_new_int(extent - 1);
+    defer _ = mlx.mlx_array_free(max_i);
+    var lo = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(lo);
+    try mlx.check(mlx.mlx_maximum(&lo, distance, zero_i, s));
+    var gather = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gather);
+    try mlx.check(mlx.mlx_minimum(&gather, lo, max_i, s));
+    var gather4 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gather4);
+    try mlx.check(mlx.mlx_reshape(&gather4, gather, &[_]c_int{ 1, 1, w_len, kv_len }, 4, s));
+    var gather_b = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gather_b);
+    try mlx.check(mlx.mlx_broadcast_to(&gather_b, gather4, &[_]c_int{ batch, heads, w_len, kv_len }, 4, s));
+
+    var bias = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bias);
+    try mlx.check(mlx.mlx_take_along_axis(&bias, rel_t, gather_b, 3, s));
+
+    var ge0 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ge0);
+    try mlx.check(mlx.mlx_greater_equal(&ge0, distance, zero_i, s));
+    const ext_i = mlx.mlx_array_new_int(extent);
+    defer _ = mlx.mlx_array_free(ext_i);
+    var lt_ext = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(lt_ext);
+    try mlx.check(mlx.mlx_less(&lt_ext, distance, ext_i, s));
+    var valid = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(valid);
+    try mlx.check(mlx.mlx_logical_and(&valid, ge0, lt_ext, s));
+    var valid4 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(valid4);
+    try mlx.check(mlx.mlx_reshape(&valid4, valid, &[_]c_int{ 1, 1, w_len, kv_len }, 4, s));
+    const zero_f = mlx.mlx_array_new_float(0.0);
+    defer _ = mlx.mlx_array_free(zero_f);
+    var rel_bias = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(rel_bias);
+    try mlx.check(mlx.mlx_where(&rel_bias, valid4, bias, zero_f, s));
+
+    // Tree ancestor visibility [W, W] bool concatenated behind [W, cached] true.
+    var vis_buf: [64 * 64]bool = undefined;
+    const wu = depths.len;
+    for (0..wu) |r| {
+        const m = masks[r];
+        for (0..wu) |c_idx| {
+            vis_buf[r * wu + c_idx] = c_idx < 32 and ((m >> @intCast(c_idx)) & 1) != 0;
+        }
+    }
+    const tree_vis = mlx.mlx_array_new_data(&vis_buf, &[_]c_int{ w_len, w_len }, 2, .bool_);
+    defer _ = mlx.mlx_array_free(tree_vis);
+    var allowed = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(allowed);
+    if (cached > 0) {
+        var pref_vis = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(pref_vis);
+        try mlx.check(mlx.mlx_ones(&pref_vis, &[_]c_int{ w_len, cached }, 2, .bool_, s));
+        const vis_vec = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ pref_vis, tree_vis }, 2);
+        defer _ = mlx.mlx_vector_array_free(vis_vec);
+        try mlx.check(mlx.mlx_concatenate_axis(&allowed, vis_vec, 1, s));
+    } else {
+        try mlx.check(mlx.mlx_copy(&allowed, tree_vis, s));
+    }
+    if (window) |w| {
+        const w_i = mlx.mlx_array_new_int(w);
+        defer _ = mlx.mlx_array_free(w_i);
+        var in_win = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(in_win);
+        try mlx.check(mlx.mlx_less(&in_win, distance, w_i, s));
+        var both = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_logical_and(&both, allowed, in_win, s));
+        _ = mlx.mlx_array_free(allowed);
+        allowed = both;
+    }
+    var allowed4 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(allowed4);
+    try mlx.check(mlx.mlx_reshape(&allowed4, allowed, &[_]c_int{ 1, 1, w_len, kv_len }, 4, s));
+
+    const neg_inf = mlx.mlx_array_new_float(-1e30);
+    defer _ = mlx.mlx_array_free(neg_inf);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_where(&out, allowed4, rel_bias, neg_inf, s));
+    return out;
+}
+
+/// Per-query log-scaling factor for tree rows: `tau_r = 1 + alpha*ln(max((q_start + depths[r] + 1)/n_floor, 1))`,
+/// f32 `[1, 1, W, 1]`.
+pub fn inklingLogScaleTauTree(s: mlx.mlx_stream, q_start: c_int, depths: []const i32, n_floor: u32, alpha: f32) !mlx.mlx_array {
+    var taus: [64]f32 = undefined;
+    const floor_f: f32 = @floatFromInt(n_floor);
+    for (depths, 0..) |d, i| {
+        const eff: f32 = @floatFromInt(q_start + d + 1);
+        taus[i] = if (eff > floor_f) 1.0 + alpha * @log(eff / floor_f) else 1.0;
+    }
+    const raw = mlx.mlx_array_new_data(&taus, &[_]c_int{ 1, 1, @intCast(depths.len), 1 }, 4, .float32);
+    defer _ = mlx.mlx_array_free(raw);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_copy(&out, raw, s));
     return out;
 }
 
