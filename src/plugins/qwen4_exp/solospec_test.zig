@@ -641,7 +641,7 @@ test "qwen4_exp solospec two-pass: greedy and keyed-sampled rounds match serial 
     };
     var tok: Tokenizer = undefined;
 
-    for (arms) |sp| {
+    for (arms, 0..) |sp, ai| {
         try p.served.resetCache();
         var serial_out: [max_tokens]u32 = undefined;
         {
@@ -650,6 +650,8 @@ test "qwen4_exp solospec two-pass: greedy and keyed-sampled rounds match serial 
             for (&serial_out) |*out| out.* = (try gen.next(a)).?;
         }
 
+        // Exercise schedule=.one_pass fallback to two-pass on arm 0, explicit .two_pass on arm 1.
+        ss.config.schedule = if (ai == 0) .one_pass else .two_pass;
         try p.served.resetCache();
         var spec_out: std.ArrayList(u32) = .empty;
         defer spec_out.deinit(a);

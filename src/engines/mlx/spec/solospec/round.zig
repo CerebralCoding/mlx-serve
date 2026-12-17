@@ -543,7 +543,7 @@ test "solospec round: buildDraftEmbeds applies xfm.emb_scale when present" {
 
     var xfm: transformer_mod.Transformer = undefined;
     xfm.s = s;
-    xfm.config = .{ .model_type = "gemma4", .hidden_size = 2 };
+    xfm.config = .{ .model_type = "inkling2_loop", .hidden_size = 2 };
     xfm.emb_w = emb_w;
     xfm.emb_s = .{ .ctx = null };
     xfm.emb_b = .{ .ctx = null };

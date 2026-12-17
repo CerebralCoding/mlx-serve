@@ -10,10 +10,7 @@ const ops = @import("../../mlx/ops.zig");
 const bases = @import("../../sdk/bases/bases.zig");
 const run_mod = @import("../../sdk/bases/run.zig");
 const reader = @import("../../sdk/bases/reader.zig");
-const lora = @import("../../sdk/weights/lora.zig");
-const log = @import("../../sdk/util/log.zig");
 const mtp_head = @import("mtp_head.zig");
-const solospec = @import("solospec.zig");
 const row_exact = @import("../../sdk/bases/blocks/row_exact.zig");
 pub const config = @import("config.zig");
 
@@ -25,11 +22,11 @@ const Linear = b.linear.Linear;
 const Verdict = abi.Verdict;
 const gpa = std.heap.c_allocator;
 
-pub const Mixer = bases.Either(solospec.Mamba2, solospec.Attention);
-pub const Ffn = bases.Either(solospec.Moe, b.mlp.ReluSq);
+pub const Mixer = bases.Either(b.mamba2.Mamba2, b.attention.HybridAttention);
+pub const Ffn = bases.Either(b.nemotron_moe.NemotronMoe, b.mlp.ReluSq);
 pub const Op = bases.Either(Mixer, Ffn);
 
-const InnerModel = bases.Hybrid(.{
+pub const Model = bases.Hybrid(.{
     .embed = b.embed.TableEmbed,
     .norm = b.norm.RmsNorm,
     .op = Op,
@@ -37,17 +34,6 @@ const InnerModel = bases.Hybrid(.{
     .seam = b.seam.AddNorm,
     .head = b.head.LmHead,
 });
-
-pub const Model = struct {
-    pub const batches_decode = InnerModel.batches_decode;
-    pub const serves_bidirectional = true;
-    pub const Layer = InnerModel.Layer;
-    pub const Weights = InnerModel.Weights;
-
-    pub fn forward(w: *const Weights, shared: *const bases.Shared, g: *ops.Graph, ids: ops.Array, run: run_mod.Run) !run_mod.Out {
-        return InnerModel.forward(w, shared, g, ids, run);
-    }
-};
 
 comptime {
     if (Model.batches_decode != config.batches_decode) @compileError("nemotron_h: config.batches_decode disagrees with the base");
@@ -72,18 +58,10 @@ fn bill(_: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) 
     out.* = .{};
 }
 
-/// Runtime-only LoRA adapter (e.g. SoloSpec), applied only when `Forward.adapter_id == id`.
-const RuntimeAdapter = struct {
-    id: u64 = 0,
-    slots: []Slot = &.{},
-    const Slot = struct { lin: *Linear, ref: lora.Ref };
-};
-
 pub const Loaded = struct {
     base: bases.Model(Model),
     layers: []Model.Layer = &.{},
     owned: reader.Owned = .{},
-    runtime_adapter: RuntimeAdapter = .{},
     /// The MTP head, once `HeadHooks.load` found one.
     head: ?*mtp_head.Head = null,
 
@@ -92,7 +70,6 @@ pub const Loaded = struct {
             h.deinit();
             gpa.destroy(h);
         }
-        if (m.runtime_adapter.slots.len > 0) gpa.free(m.runtime_adapter.slots);
         m.owned.deinit();
         gpa.free(m.layers);
         m.base.shared.deinit();
@@ -141,107 +118,9 @@ pub fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     // (router, experts, shared and latent projections) runs outside `qmatmul`, on stock kernels.
     if (c.quant.mode == .affine and c.quant.bits == 2 and c.quant.group_size == 128)
         try reader.armTernary(.{ &m.layers, &m.base.weights.head }, b.nemotron_moe.NemotronMoe.Weights, reader.gatherOnly(&m.base.weights.head, embed), r.s);
-    const adapted = lora.launchFor(ctx.model_dir.slice()).any();
-    if (adapted) try attachLaunchLora(m, ctx.model_dir.slice(), r.s);
     // A bound drafter's verify rows reproduce serial decode only when every projection fits the row kernels.
-    m.base.row_exact = if (adapted or m.owned.outside_rows or !row_exact.fits(&head)) .off else .rows;
-    if (lora.draftAdapterFor(ctx.model_dir.slice())) |da| try attachRuntimeLora(m, da, r.s);
+    m.base.row_exact = if (m.owned.outside_rows or !row_exact.fits(&head)) .off else .rows;
     return m;
-}
-
-fn targetLinear(layers: []Model.Layer, layer: usize, slot: solospec.TargetSlot) ?*Linear {
-    if (layer >= layers.len) return null;
-    return switch (layers[layer].op) {
-        .first => |*mix| switch (mix.*) {
-            .first => |*mb| switch (slot) {
-                .mamba_in => &mb.in_proj,
-                .mamba_out => &mb.out_proj,
-                else => null,
-            },
-            .second => |*at| switch (slot) {
-                .q => &at.q,
-                .k => &at.k,
-                .v => &at.v,
-                .o => &at.o,
-                else => null,
-            },
-        },
-        .second => |*ffn| switch (ffn.*) {
-            .first => null,
-            .second => |*mlp| switch (slot) {
-                .mlp_up => &mlp.up,
-                .mlp_down => &mlp.down,
-                else => null,
-            },
-        },
-    };
-}
-
-fn bindAdapter(m: *Loaded, ad: *const lora.LoadedAdapter, runtime: ?*std.ArrayList(RuntimeAdapter.Slot), s: mlx.mlx_stream) !usize {
-    if (ad.file.entries.len == 0) return error.EmptyAdapter;
-    if (ad.file.incomplete > 0) return error.IncompleteAdapter;
-    if (ad.file.hasLokr()) return error.LokrUnsupported;
-    var bound: usize = 0;
-    for (ad.file.entries) |*e| {
-        const parsed = solospec.parseModuleName(e.module) orelse return error.UnknownAdapterModule;
-        const lin = targetLinear(m.layers, parsed.layer, parsed.slot) orelse return error.UnknownAdapterModule;
-        if (lin.w.ctx == null) return error.LoraUnsupportedLayout;
-        const in, const out = try lora.projDims(lin);
-        const ash = mlx.getShape(e.at);
-        const bsh = mlx.getShape(e.bt);
-        if (ash[1] != bsh[0] or ash[0] != in or bsh[1] != out) return error.LoraShape;
-        if (lin.lora_count >= lora.MAX_LORAS) return error.TooManyLoras;
-        const ref = try lora.textRef(e.at, e.bt, null, 0, e.scale, .bfloat16, s);
-        m.owned.own(ref.at) catch |err| {
-            _ = mlx.mlx_array_free(ref.at);
-            _ = mlx.mlx_array_free(ref.bt);
-            return err;
-        };
-        m.owned.own(ref.bt) catch |err| {
-            _ = mlx.mlx_array_free(ref.bt);
-            return err;
-        };
-        if (runtime) |list| {
-            try list.append(gpa, .{ .lin = lin, .ref = ref });
-        } else {
-            lin.lora_refs[lin.lora_count] = ref;
-            lin.lora_count += 1;
-        }
-        bound += 1;
-    }
-    return bound;
-}
-
-fn attachLaunchLora(m: *Loaded, model_dir: []const u8, s: mlx.mlx_stream) !void {
-    const lv = lora.launchFor(model_dir);
-    if (!lv.any()) return;
-    if (lv.modules.len > 0) return error.LoraModules;
-    const single = lv.single.?;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    var ad = try lora.loadPeft(io, gpa, single.path, .generic, single.scale, false);
-    defer {
-        gpa.free(ad.name);
-        ad.file.deinit();
-    }
-    const n = try bindAdapter(m, &ad, null, s);
-    const meta = try gpa.alloc(lora.AdapterMeta, 1);
-    meta[0] = .{ .alias = "", .name = try gpa.dupe(u8, ad.name), .scale = ad.scale, .folded = false, .digest = ad.digest };
-    lora.publishProps(model_dir, meta);
-    log.info("[lora] nemotron_h attached {d} projections, scale {d}\n", .{ n, ad.scale });
-}
-
-fn attachRuntimeLora(m: *Loaded, da: lora.DraftAdapter, s: mlx.mlx_stream) !void {
-    const io = std.Io.Threaded.global_single_threaded.io();
-    var ad = try lora.loadPeft(io, gpa, da.path, .generic, null, false);
-    defer {
-        gpa.free(ad.name);
-        ad.file.deinit();
-    }
-    var slots: std.ArrayList(RuntimeAdapter.Slot) = .empty;
-    errdefer slots.deinit(gpa);
-    const n = try bindAdapter(m, &ad, &slots, s);
-    m.runtime_adapter = .{ .id = da.id, .slots = try slots.toOwnedSlice(gpa) };
-    log.info("[solospec] nemotron_h attached runtime draft LoRA: {d} projections, scale {d}\n", .{ n, ad.scale });
 }
 
 /// The axis-`axis` width of the source's `full` tensor (a bank's width, read before any transpose).
@@ -396,21 +275,6 @@ fn unload(mp: *anyopaque) callconv(.c) void {
 
 fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m: *Loaded = @ptrCast(@alignCast(mp));
-    const adapter_id = if (f.size >= @offsetOf(abi.Forward, "adapter_id") + @sizeOf(u64)) f.adapter_id else 0;
-    const active_rt = adapter_id != 0 and m.runtime_adapter.id == adapter_id;
-    if (adapter_id != 0 and !active_rt) return Verdict.refuse(.unsupported, "nemotron_h: unknown adapter_id");
-    if (active_rt) {
-        for (m.runtime_adapter.slots) |sl| {
-            sl.lin.lora_refs[sl.lin.lora_count] = sl.ref;
-            sl.lin.lora_count += 1;
-        }
-    }
-    defer if (active_rt) {
-        for (m.runtime_adapter.slots) |sl| {
-            sl.lin.lora_count -= 1;
-            sl.lin.lora_refs[sl.lin.lora_count] = lora.no_ref;
-        }
-    };
     return run_mod.tableForward(Model, &m.base, f, out);
 }
 /// The tiny trunk's tensors (Mamba2, attention, MoE and MLP layers, width 64, seeded f32 weights) under `root`, its
@@ -479,5 +343,4 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
 
 test {
     _ = config;
-    _ = solospec;
 }

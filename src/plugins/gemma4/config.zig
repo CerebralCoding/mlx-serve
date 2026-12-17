@@ -71,7 +71,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         c.num_kv_shared_layers >= c.num_hidden_layers or (c.has_sliding_window and c.sliding_window_pattern == 0) or
         c.partial_rotary_factor_global <= 0 or c.partial_rotary_factor_global > 1)
         return unsupported("dimensions out of range");
-    const v = gemma.finish(dir, d.root, c, stub, .{ .batches_decode = batches_decode, .moe = c.num_experts > 0, .exact_resumed = true, .dflash_capture = true, .spec_tree = true, .prefill_mask = true, .lora = true }, out);
+    const v = gemma.finish(dir, d.root, c, stub, .{ .batches_decode = batches_decode, .moe = c.num_experts > 0, .exact_resumed = true, .dflash_capture = true, .prefill_mask = true, .lora = true }, out);
     if (!v.isOk()) return v;
     out.cache.sliding_ring = if (c.has_sliding_window) sliding_ring.rows(c.sliding_window) else 0;
     // Gemma 4 opens its own `<|channel>thought` block when asked to think.
@@ -113,7 +113,7 @@ test "gemma4 config: a nested text config parses into the Gemma 4 traits, its KV
     try testing.expectEqual(@as(?u32, 3), c.kvSource(4));
     try testing.expectEqual(@as(?u32, 2), c.kvSource(5));
     try testing.expectEqualSlices(u32, &.{ 1, 106, 50 }, p.shell.eos[0..p.shell.eos_count]);
-    try testing.expect(p.caps.batches_decode and p.caps.exact_resumed and p.caps.spec_tree);
+    try testing.expect(p.caps.batches_decode and p.caps.exact_resumed);
     var lay: [6]abi.LayerCache = undefined;
     try testing.expectEqual(@as(u32, 6), layout(&p, null, &lay, 6));
     try testing.expect(lay[2].kind == .full and lay[2].k_dim == 512 and lay[4].kv_source == 3 and lay[0].window == 512);
@@ -123,7 +123,7 @@ test "gemma4 config: the 26B-A4B pack declares its experts and batched decode" {
     var p: abi.Parsed = .{};
     try testing.expect(parseJson(@embedFile("../../fixtures/model-configs/gemma-4-26b-a4b-it-4bit.json"), &p).isOk());
     defer freeParsed(&p);
-    try testing.expect(p.caps.moe and p.caps.batches_decode and p.caps.spec_tree);
+    try testing.expect(p.caps.moe and p.caps.batches_decode);
 }
 
 test "gemma4 config: experts with per-layer inputs and the drafter fixtures are declined" {

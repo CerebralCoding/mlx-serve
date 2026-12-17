@@ -136,7 +136,7 @@ test "solospecTreeSupported honors Caps.spec_tree without requiring rowExactDeco
     binding.parsed.caps.spec_tree = true;
 
     var xfm: Transformer = undefined;
-    xfm.config = .{ .model_type = "gemma4", .row_exact_covered = false, .dflash_bound = false, .plugin = &binding };
+    xfm.config = .{ .model_type = "inkling2_loop", .row_exact_covered = false, .dflash_bound = false, .plugin = &binding };
     xfm.plugin = @ptrFromInt(0x1000);
     xfm.rht = null;
     xfm.ssm_entries = null;

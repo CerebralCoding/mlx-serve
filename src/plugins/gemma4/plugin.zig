@@ -20,7 +20,6 @@ const ops = @import("../../mlx/ops.zig");
 const quantParamsFromGeometry = @import("../../sdk/quant/params.zig").quantParamsFromGeometry;
 pub const config = @import("config.zig");
 pub const decoder = @import("decoder.zig");
-const lora = @import("../../sdk/weights/lora.zig");
 const gemma_lora = @import("lora.zig");
 
 pub const plugin = config.plugin;
@@ -60,10 +59,8 @@ pub const Loaded = struct {
     compiled: compiled_mod.Compiled = undefined,
     /// The experts' routing chain compiled (packs with experts, on a GPU).
     routing: bases_compiled.Closure = .{ .ctx = null },
-    runtime_adapter: gemma_lora.RuntimeAdapter = .{},
 
     fn release(m: *Loaded) void {
-        m.runtime_adapter.deinit();
         bases_compiled.free(&m.routing);
         m.angles.deinit();
         m.compiled.deinit();
@@ -149,7 +146,6 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     m.base.weights = w;
     if (gemma.ternaryCandidate(c)) try load_mod.armTernary(.{ &m.layers, &m.base.weights.head.head, &m.base.weights.ple_table, &m.base.weights.ple_proj }, null, load_mod.gatherOnly(&m.base.weights.head.head, embed), s);
     try gemma_lora.attach(m, ctx.model_dir.slice());
-    if (lora.draftAdapterFor(ctx.model_dir.slice())) |da| try gemma_lora.attachRuntime(m, da);
     return m;
 }
 
@@ -271,15 +267,6 @@ pub fn unload(mp: *anyopaque) callconv(.c) void {
 
 pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m: *Loaded = @ptrCast(@alignCast(mp));
-    if (f.onepassVerifyRows() > 0) return Verdict.refuse(.unsupported, "gemma4: one-pass SoloSpec unsupported");
-    const adapter_id = if (f.size >= @offsetOf(abi.Forward, "adapter_id") + @sizeOf(u64)) f.adapter_id else 0;
-    const active_rt = adapter_id != 0 and m.runtime_adapter.id == adapter_id;
-    if (adapter_id != 0 and !active_rt) return Verdict.refuse(.unsupported, "gemma4: unknown adapter_id");
-    const bidirectional = f.size >= @offsetOf(abi.Forward, "bidirectional") + @sizeOf(bool) and f.bidirectional;
-    if (active_rt) m.runtime_adapter.activate();
-    defer if (active_rt) m.runtime_adapter.deactivate();
-    m.base.weights.draft_moe_top_k = if (active_rt and bidirectional) moe.SOLOSPEC_DRAFT_TOP_K else 0;
-    defer m.base.weights.draft_moe_top_k = 0;
     return run_mod.tableForward(decoder, &m.base, f, out);
 }
 

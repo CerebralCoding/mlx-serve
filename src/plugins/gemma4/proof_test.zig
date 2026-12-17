@@ -34,7 +34,7 @@ fn oracle(comptime name: []const u8) proof.Oracle {
 }
 
 pub const H = 128;
-pub const VOCAB = 256;
+const VOCAB = 256;
 pub const INTER = 256;
 
 fn at(buf: []u8, layer: usize, name: []const u8) ![]const u8 {
@@ -43,7 +43,7 @@ fn at(buf: []u8, layer: usize, name: []const u8) ![]const u8 {
 
 /// Six layers (sliding, sliding, full, sliding, then two reading layers 3 and 2): hd 256 sliding over 1 KV head, hd
 /// 512 full layers over `gkv` heads; `pd` > 0 adds per-layer embeddings; `k_eq_v` full layers project no v.
-pub fn writeGemma4(p: *fixture.Pack, q: ?Quant, pd: c_int, shared: usize, k_eq_v: bool, head: bool) !void {
+fn writeGemma4(p: *fixture.Pack, q: ?Quant, pd: c_int, shared: usize, k_eq_v: bool, head: bool) !void {
     var buf: [192]u8 = undefined;
     const m = "language_model.model.";
     const n = 6;
@@ -84,7 +84,7 @@ const layer_types =
     \\"layer_types":["sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","full_attention"],
 ;
 
-pub const e_series =
+const e_series =
     \\{"model_type":"gemma4","text_config":{"model_type":"gemma4_text","hidden_size":128,"intermediate_size":256,
     \\"num_hidden_layers":6,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":256,"global_head_dim":512,
     \\"num_kv_shared_layers":2,"attention_k_eq_v":true,"hidden_size_per_layer_input":256,"vocab_size":256,
@@ -95,7 +95,7 @@ pub const e_series =
     \\"eos_token_id":[1,106],"quantization":{"group_size":64,"bits":4}}
 ;
 
-pub const dense31b =
+const dense31b =
     \\{"model_type":"gemma4_text","hidden_size":128,"intermediate_size":256,"num_hidden_layers":6,
     \\"num_attention_heads":2,"num_key_value_heads":1,"head_dim":256,"global_head_dim":512,"num_global_key_value_heads":1,
     \\"attention_k_eq_v":true,"vocab_size":256,"rms_norm_eps":1e-6,"sliding_window":4,"tie_word_embeddings":false,
@@ -257,7 +257,7 @@ const moe_layer_types =
     \\"layer_types":["sliding_attention","sliding_attention","full_attention","sliding_attention"],
 ;
 
-pub const a4b =
+const a4b =
     \\{"model_type":"gemma4","text_config":{"model_type":"gemma4_text","hidden_size":128,"intermediate_size":256,
     \\"num_hidden_layers":4,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":256,"global_head_dim":512,
     \\"num_global_key_value_heads":1,"attention_k_eq_v":true,"vocab_size":256,"rms_norm_eps":1e-6,"sliding_window":4,
@@ -652,7 +652,7 @@ test "gemma4 plugin: LTX 2.5's text encoder states over a left-padded prompt rep
 
 // ── --lora (unfused adapters on dense, PLE, KV-shared, K=V, bf16 and 26B-A4B shared MLP) ──
 
-pub const Adapted = struct {
+const Adapted = struct {
     tmp: testing.TmpDir,
     dir: []u8,
     cfg: model.ModelConfig,
@@ -660,7 +660,7 @@ pub const Adapted = struct {
     tables: [2]?mlx.mlx_array,
     declined: [2]bool,
 
-    pub fn open(p: *fixture.Pack, json: []const u8, single: ?lora.LaunchSingle, modules: []const lora.LaunchModule) !Adapted {
+    fn open(p: *fixture.Pack, json: []const u8, single: ?lora.LaunchSingle, modules: []const lora.LaunchModule) !Adapted {
         const a = testing.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
         const tables = fused_act.gelu_tanh_tables;
@@ -680,7 +680,7 @@ pub const Adapted = struct {
         return .{ .tmp = tmp, .dir = dir, .cfg = cfg, .xfm = xfm, .tables = tables, .declined = declined };
     }
 
-    pub fn close(s: *Adapted) void {
+    fn close(s: *Adapted) void {
         s.xfm.deinit();
         s.cfg.deinit(testing.allocator);
         testing.allocator.free(s.dir);
@@ -695,7 +695,7 @@ pub const Adapted = struct {
     }
 };
 
-pub const LoraTarget = struct { name: []const u8, in: c_int, out: c_int, force_nonzero: bool = false };
+const LoraTarget = struct { name: []const u8, in: c_int, out: c_int, force_nonzero: bool = false };
 
 fn collectTargets(m: *const gemma4.Loaded, prefix: []const u8, out: *std.ArrayList(LoraTarget), names: *std.ArrayList(u8)) !void {
     const a = testing.allocator;
@@ -731,7 +731,7 @@ fn collectTargets(m: *const gemma4.Loaded, prefix: []const u8, out: *std.ArrayLi
     }
 }
 
-pub fn writeAdapter(dir: []const u8, targets: []const LoraTarget, zero_b: bool, seed: u64) !void {
+fn writeAdapter(dir: []const u8, targets: []const LoraTarget, zero_b: bool, seed: u64) !void {
     const a = testing.allocator;
     const r = 4;
     var prng = std.Random.DefaultPrng.init(seed);
@@ -1088,8 +1088,4 @@ test "gemma4 plugin: --lora on a dense 31B bf16 pack accepts model.layers.* keys
         try adaptedLogits(&sh.xfm, 6, &real);
     }
     try testing.expect(!std.mem.eql(f32, bare.items, real.items));
-}
-
-test {
-    _ = @import("solospec_test.zig");
 }
