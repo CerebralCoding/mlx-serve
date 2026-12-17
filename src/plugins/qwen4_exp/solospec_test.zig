@@ -620,6 +620,18 @@ test "qwen4_exp solospec two-pass: greedy and keyed-sampled rounds match serial 
     defer ss.deinit();
     try ss.bindWithMaskId(&p.served, 1);
     try testing.expect(trunk_hooks.solospecTreeSupported(&p.served));
+    try testing.expect(!trunk_hooks.solospecOnePassSupported(&p.served));
+
+    // Direct one-pass forward is refused defensively; schedule=.one_pass falls back cleanly to two-pass.
+    {
+        try p.served.resetCache();
+        var fctx = p.served.defaultCtx();
+        fctx.onepass_verify_rows = 1;
+        const bad = [_]i32{ 3, 1, 1 };
+        const barr = tokenArr(&bad);
+        defer _ = mlx.mlx_array_free(barr);
+        try testing.expectError(error.PluginForwardFailed, p.served.forwardWith(&fctx, barr));
+    }
 
     const prompt = [_]u32{ 3, 7, 1, 12, 30, 5, 9, 22, 4, 17, 2, 28, 40, 41, 3, 7 };
     const max_tokens: u32 = 16;

@@ -1,5 +1,5 @@
 //! engines/mlx/spec/trunk_hooks.
-//! Owns lmHeadForDraft, tileLaneWeights, specTreeSupported, solospecTreeSupported, lmHeadRowsForDraft.
+//! Owns lmHeadForDraft, tileLaneWeights, specTreeSupported, solospecTreeSupported, solospecOnePassSupported, lmHeadRowsForDraft.
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
@@ -95,6 +95,14 @@ pub fn solospecTreeSupported(self: *const Transformer) bool {
     return self.ssm_entries == null or gdnDecodeRecurEnabled();
 }
 
+/// SoloSpec one-pass fused `[V | D]` eligibility: requires `Caps.solospec_onepass` in addition to
+/// `solospecTreeSupported` so plugins that only serve two-pass fall back cleanly instead of running
+/// unguarded one-pass forwards.
+pub fn solospecOnePassSupported(self: *const Transformer) bool {
+    const pb = self.config.plugin orelse return false;
+    return pb.parsed.caps.solospec_onepass and solospecTreeSupported(self);
+}
+
 /// The quantized head's first `rows` vocab rows only (a draft vocabulary).
 pub fn lmHeadRowsForDraft(self: *const Transformer, x: mlx.mlx_array, rows: c_int) !mlx.mlx_array {
     if (self.lm_head_s.ctx == null) return self.lmHeadProject(x);
@@ -139,7 +147,13 @@ test "solospecTreeSupported honors Caps.spec_tree without requiring rowExactDeco
     xfm.ssm_entries = &.{};
     try std.testing.expectEqual(gdnDecodeRecurEnabled() and mlx.metalKernelsAvailable(), solospecTreeSupported(&xfm));
 
-    // Without Caps.spec_tree, declines.
+    // Without Caps.solospec_onepass, one-pass declines even when spec_tree is true.
+    try std.testing.expect(!solospecOnePassSupported(&xfm));
+    binding.parsed.caps.solospec_onepass = true;
+    try std.testing.expectEqual(gdnDecodeRecurEnabled() and mlx.metalKernelsAvailable(), solospecOnePassSupported(&xfm));
+
+    // Without Caps.spec_tree, both decline.
     binding.parsed.caps.spec_tree = false;
     try std.testing.expect(!solospecTreeSupported(&xfm));
+    try std.testing.expect(!solospecOnePassSupported(&xfm));
 }

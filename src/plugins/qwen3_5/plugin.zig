@@ -822,6 +822,7 @@ pub fn unload(mp: *anyopaque) callconv(.c) void {
 pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m: *Loaded = @ptrCast(@alignCast(mp));
     if (!abi.declaresMode(m.caps, f.mode)) return Verdict.refuse(.unsupported, "forward mode not declared");
+    if (f.onepassVerifyRows() > 0 and !m.caps.solospec_onepass) return Verdict.refuse(.unsupported, "qwen3_5: one-pass SoloSpec unsupported");
     const adapter_id = if (f.size >= @offsetOf(abi.Forward, "adapter_id") + @sizeOf(u64)) f.adapter_id else 0;
     const active_rt = adapter_id != 0 and m.runtime_adapter.id == adapter_id;
     if (adapter_id != 0 and !active_rt) return Verdict.refuse(.unsupported, "qwen3_5: unknown adapter_id");

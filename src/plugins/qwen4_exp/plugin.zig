@@ -372,6 +372,7 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     // Pooled QSA keys rope at block starts off the slot's whole M-RoPE table, which only the engine's context carries.
     if (f.mrope.ctx != null and engineCtx().* == null) return Verdict.refuse(.unsupported, "qwen4_exp: M-RoPE needs the slot's position table");
     if (f.rows == 0) return Verdict.refuse(.failed, "qwen4_exp: a forward of no rows");
+    if (f.onepassVerifyRows() > 0) return Verdict.refuse(.unsupported, "qwen4_exp: one-pass SoloSpec unsupported");
     const adapter_id = if (f.size >= @offsetOf(abi.Forward, "adapter_id") + @sizeOf(u64)) f.adapter_id else 0;
     const active_rt = adapter_id != 0 and m.draft_lora != null and m.draft_lora.?.id == adapter_id;
     if (adapter_id != 0 and !active_rt) return Verdict.refuse(.unsupported, "qwen4_exp: unknown adapter_id");

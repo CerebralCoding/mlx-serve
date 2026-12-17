@@ -4,6 +4,7 @@
 const std = @import("std");
 const Generator = @import("../../generate/generator.zig").Generator;
 const DrafterStepResult = @import("../drafter.zig").DrafterStepResult;
+const trunk_hooks = @import("../trunk_hooks.zig");
 
 pub const config = @import("config.zig");
 pub const litetree = @import("litetree.zig");
@@ -28,7 +29,10 @@ pub fn nextSoloSpec(self: *Generator, allocator: std.mem.Allocator) !?DrafterSte
     const m = self.solospec.?;
     return switch (m.config.schedule) {
         .two_pass => round.nextSoloSpec(self, allocator),
-        .one_pass => onepass.nextSoloSpecOnePass(self, allocator),
+        .one_pass => if (trunk_hooks.solospecOnePassSupported(self.xfm))
+            onepass.nextSoloSpecOnePass(self, allocator)
+        else
+            round.nextSoloSpec(self, allocator),
     };
 }
 

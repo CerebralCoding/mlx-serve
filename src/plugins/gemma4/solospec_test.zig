@@ -688,9 +688,21 @@ test "gemma4 solospec: two-pass Prediction Carry + tree verify matches serial gr
         defer ss.deinit();
         try ss.bindWithMaskId(&lp.xfm, 0);
         try testing.expect(trunk_hooks.solospecTreeSupported(&lp.xfm));
+        try testing.expect(!trunk_hooks.solospecOnePassSupported(&lp.xfm));
+
+        // Direct one-pass forward is refused defensively; schedule=.one_pass falls back cleanly to two-pass.
+        {
+            try lp.xfm.resetCache();
+            var fctx = lp.xfm.defaultCtx();
+            fctx.onepass_verify_rows = 1;
+            const bad = [_]i32{ 5, 0, 0 };
+            const barr = mlx.mlx_array_new_data(&bad, &[_]c_int{ 1, 3 }, 2, .int32);
+            defer _ = mlx.mlx_array_free(barr);
+            try testing.expectError(error.PluginForwardFailed, lp.xfm.forwardWith(&fctx, barr));
+        }
 
         var tok: Tokenizer = undefined;
-        for (arms) |sp| {
+        for (arms, 0..) |sp, ai| {
             try lp.xfm.resetCache();
             var serial_out: [max_tokens]u32 = undefined;
             {
@@ -699,6 +711,8 @@ test "gemma4 solospec: two-pass Prediction Carry + tree verify matches serial gr
                 for (&serial_out) |*out| out.* = (try gen.next(a)).?;
             }
 
+            // Exercise schedule=.one_pass fallback to two-pass on arm 0, explicit .two_pass on arm 1.
+            ss.config.schedule = if (ai == 0) .one_pass else .two_pass;
             try lp.xfm.resetCache();
             var ss_out: std.ArrayList(u32) = .empty;
             defer ss_out.deinit(a);

@@ -427,6 +427,17 @@ test "inkling2 solospec served: two-pass 1-loop draft and tree verify (W=8 & W=2
     defer ss.deinit();
     try ss.bindWithMaskId(&xfm, 0);
     try testing.expect(trunk_hooks.solospecTreeSupported(&xfm));
+    try testing.expect(!trunk_hooks.solospecOnePassSupported(&xfm));
+
+    {
+        try xfm.resetCache();
+        var fctx = xfm.defaultCtx();
+        fctx.onepass_verify_rows = 1;
+        const bad = [_]i32{ 1, 0, 0 };
+        const barr = mlx.mlx_array_new_data(&bad, &[_]c_int{ 1, 3 }, 2, .int32);
+        defer _ = mlx.mlx_array_free(barr);
+        try testing.expectError(error.PluginForwardFailed, xfm.forwardWith(&fctx, barr));
+    }
 
     const prompt_u32 = [_]u32{ 1, 17, 42, 55, 3, 9, 7, 30 };
     const n_steps: u32 = 8;

@@ -1797,6 +1797,7 @@ fn unload(mp: *anyopaque) callconv(.c) void {
 
 fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const m: *Loaded = @ptrCast(@alignCast(mp));
+    if (f.onepassVerifyRows() > 0) return abi.Verdict.refuse(.unsupported, "inkling2: one-pass SoloSpec unsupported");
     kernels.setHost(m.host);
     // The request's adapter (`--lora-module` alias, the engine stamps `Forward.adapter_id`): its
     // 1-based position on the layers' refs (0 = none), read once here. An unknown id refuses — it

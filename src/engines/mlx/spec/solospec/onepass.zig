@@ -205,7 +205,7 @@ pub fn nextSoloSpecOnePass(self: *Generator, allocator: std.mem.Allocator) !?Dra
     const remaining = self.max_tokens - self.completion_tokens;
     const serial = self.sampling.keyed and self.sampling.temperature > 0.01 and self.sampling.seed != null;
     const stochastic_unkeyed = self.sampling.temperature > 0.01 and self.sampling.top_k != 1 and !serial;
-    if (self.spec_disabled_runtime or remaining <= 1 or !trunk_hooks.solospecTreeSupported(xfm) or stochastic_unkeyed) {
+    if (self.spec_disabled_runtime or remaining <= 1 or !trunk_hooks.solospecOnePassSupported(xfm) or stochastic_unkeyed) {
         self.solospec_onepass.clear();
         self.solospec_ctx.clear();
         const tok = (try self.next(allocator)) orelse return null;
