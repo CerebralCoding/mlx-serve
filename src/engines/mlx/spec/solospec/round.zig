@@ -420,10 +420,12 @@ pub fn nextSoloSpec(self: *Generator, allocator: std.mem.Allocator) !?DrafterSte
     defer _ = mlx.mlx_array_free(verify_input);
 
     self.ctx.capture_ssm_seq = self.ctx.ssm_entries != null;
+    self.ctx.spec_verify = true;
     self.ctx.tree = &spec_tree;
     self.ctx.pipeline_build = VERIFY_PIPELINE_LAYERS;
     const verify_res = xfm.forwardWith(&self.ctx, verify_input);
     self.ctx.capture_ssm_seq = false;
+    self.ctx.spec_verify = false;
     self.ctx.tree = null;
     self.ctx.pipeline_build = 0;
     const verify_logits = try verify_res;

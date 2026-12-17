@@ -13,6 +13,7 @@ const plugin_driver = @import("../../plugin/driver.zig");
 const Generator = @import("../../generate/generator.zig").Generator;
 const DrafterStepResult = @import("../drafter.zig").DrafterStepResult;
 const dflash_tree = @import("../dflash_tree.zig");
+const trunk_hooks = @import("../trunk_hooks.zig");
 const verify_mod = @import("../verify.zig");
 const isEosId = @import("../../../../sdk/request/stops.zig").isEosId;
 const config_mod = @import("config.zig");
@@ -204,7 +205,7 @@ pub fn nextSoloSpecOnePass(self: *Generator, allocator: std.mem.Allocator) !?Dra
     const remaining = self.max_tokens - self.completion_tokens;
     const serial = self.sampling.keyed and self.sampling.temperature > 0.01 and self.sampling.seed != null;
     const stochastic_unkeyed = self.sampling.temperature > 0.01 and self.sampling.top_k != 1 and !serial;
-    if (self.spec_disabled_runtime or remaining <= 1 or !xfm.specTreeSupported() or stochastic_unkeyed) {
+    if (self.spec_disabled_runtime or remaining <= 1 or !trunk_hooks.solospecTreeSupported(xfm) or stochastic_unkeyed) {
         self.solospec_onepass.clear();
         self.solospec_ctx.clear();
         const tok = (try self.next(allocator)) orelse return null;
@@ -372,7 +373,7 @@ pub fn nextSoloSpecOnePass(self: *Generator, allocator: std.mem.Allocator) !?Dra
                 try extractDraftTopK(allocator, d_2d, d_avail, k, model.mask_token_id, self.sampling.suppress_mask, draft_ids, draft_lp, s);
             }
 
-            const next_max_nodes: usize = @min(dflash_tree.dflashTreeNodes(@intCast(d_avail)), next_remaining - 1);
+            const next_max_nodes: usize = @min(dflash_tree.solospecTreeNodes(d_avail), next_remaining - 1);
             const next_tree: litetree_mod.DraftTree = if (model.litetree) |*lt| blk: {
                 var g = Graph.init(allocator, s);
                 defer g.deinit();

@@ -211,11 +211,10 @@ test "inkling2 solospec served: two-pass 1-loop draft and tree verify (W=8 & W=2
     const fixture = @import("../../sdk/testing/fixture.zig");
     const parity = @import("../../sdk/testing/parity.zig");
     const lora_stack = @import("../../sdk/weights/lora.zig");
-    const ops = @import("../../mlx/ops.zig");
     const transformer_mod = @import("../../engines/mlx/transformer.zig");
+    const SamplingParams = @import("../../engines/mlx/sampling/params.zig").SamplingParams;
     const solospec_mod = @import("../../engines/mlx/spec/solospec/solospec.zig");
-    const solospec_round = @import("../../engines/mlx/spec/solospec/round.zig");
-    const keyed_sample = @import("../../engines/mlx/sampling/keyed_sample.zig");
+    const trunk_hooks = @import("../../engines/mlx/spec/trunk_hooks.zig");
 
     const a = testing.allocator;
     const io = testing.io;
@@ -421,174 +420,50 @@ test "inkling2 solospec served: two-pass 1-loop draft and tree verify (W=8 & W=2
         try testing.expectEqual(@as(usize, 0), parity.decidedMisses(got_copy, want_slice, 1, VOCAB));
     }
 
-    // 2. Full SoloSpec two-pass generation loop (Pass 1 bidirectional 1-loop draft + rollback -> Pass 2
-    //    Forward.tree verify + commitTreePath) vs serial decode for greedy AND keyed-sampled arms.
-    const Arm = struct { name: []const u8, temp: f32, seed: u64 };
-    const arms = [_]Arm{
-        .{ .name = "greedy", .temp = 0.0, .seed = 0 },
-        .{ .name = "keyed_sampled", .temp = 0.5, .seed = 7 },
+    // 2. Full SoloSpec two-pass generation via Generator.nextSoloSpec (Pass 1 bidirectional 1-loop
+    //    draft + rollback -> Pass 2 Forward.tree verify + dflash_tree.commitTreePath) vs serial decode
+    //    for greedy AND keyed-sampled arms.
+    var ss = try solospec_mod.loadSoloSpec(io, a, xfm.s, adapter_dir);
+    defer ss.deinit();
+    try ss.bindWithMaskId(&xfm, 0);
+    try testing.expect(trunk_hooks.solospecTreeSupported(&xfm));
+
+    const prompt_u32 = [_]u32{ 1, 17, 42, 55, 3, 9, 7, 30 };
+    const n_steps: u32 = 8;
+    const arms = [_]SamplingParams{
+        .{ .temperature = 0.0 },
+        .{ .temperature = 0.5, .seed = 7 },
     };
-    const n_steps: usize = 6;
-    const block_size: usize = 4;
+    var tok: Tokenizer = undefined;
 
-    for (arms) |arm| {
-        const pickAt = struct {
-            fn select(logits_row: mlx.mlx_array, step_idx: u64, temp: f32, seed: u64, s: mlx.mlx_stream) !u32 {
-                if (temp <= 0.01) {
-                    var arg = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(arg);
-                    try mlx.check(mlx.mlx_argmax_axis(&arg, logits_row, -1, false, s));
-                    try mlx.check(mlx.mlx_array_eval(arg));
-                    return @intCast(mlx.mlx_array_data_uint32(arg).?[0]);
-                }
-                const tok_arr = try keyed_sample.sample(logits_row, .{ .seed = seed, .temperature = temp, .top_p = 1.0, .top_k = 0 }, &.{@intCast(step_idx)}, s);
-                defer _ = mlx.mlx_array_free(tok_arr);
-                try mlx.check(mlx.mlx_array_eval(tok_arr));
-                return mlx.mlx_array_data_uint32(tok_arr).?[0];
-            }
-        }.select;
-
-        // Serial reference tokens.
+    for (arms) |sp| {
+        try xfm.resetCache();
         var serial_toks: [n_steps]u32 = undefined;
         {
-            try xfm.resetCache();
-            const pref_arr = mlx.mlx_array_new_data(&prompt_ids, &[_]c_int{ 1, prompt_ids.len }, 2, .int32);
-            defer _ = mlx.mlx_array_free(pref_arr);
-            const last_logits = try xfm.forward(pref_arr);
-            defer _ = mlx.mlx_array_free(last_logits);
-            var g = ops.Graph.init(a, xfm.s);
-            defer g.deinit();
-            const last_row = try g.sliceAxis(last_logits, 1, prompt_ids.len - 1, prompt_ids.len);
-            var cur = try pickAt(last_row, 0, arm.temp, arm.seed, xfm.s);
-            serial_toks[0] = cur;
-            for (1..n_steps) |step_i| {
-                const tok = [_]i32{@intCast(cur)};
-                const t_arr = mlx.mlx_array_new_data(&tok, &[_]c_int{ 1, 1 }, 2, .int32);
-                defer _ = mlx.mlx_array_free(t_arr);
-                const o = try xfm.forward(t_arr);
-                defer _ = mlx.mlx_array_free(o);
-                cur = try pickAt(o, step_i, arm.temp, arm.seed, xfm.s);
-                serial_toks[step_i] = cur;
-            }
+            var gen = try Generator.initWithOptions(io, a, &xfm, &tok, &prompt_u32, n_steps, sp, &.{}, .{});
+            defer gen.deinit(a);
+            for (&serial_toks) |*out| out.* = (try gen.next(a)).?;
         }
 
-        // SoloSpec two-pass: Pass 1 (bidirectional 1-loop draft under SOLOSPEC_ADAPTER_ID with buildDraftEmbeds +
-        // KV/SSM rollback) -> build tree (seeded with one candidate matching serial so multi-token acceptance is
-        // exercised alongside draft candidates) -> Pass 2 (Forward.tree verify at adapter_id=0 + commitTreePath).
-        var solo_toks: [n_steps]u32 = undefined;
-        var multi_commit_rounds: usize = 0;
+        try xfm.resetCache();
+        var solo_toks: std.ArrayList(u32) = .empty;
+        defer solo_toks.deinit(a);
+        var rounds: u64 = 0;
         {
-            try xfm.resetCache();
-            const pref_arr = mlx.mlx_array_new_data(&prompt_ids, &[_]c_int{ 1, prompt_ids.len }, 2, .int32);
-            defer _ = mlx.mlx_array_free(pref_arr);
-            const pref_out = try xfm.forward(pref_arr);
-            defer _ = mlx.mlx_array_free(pref_out);
-            var g0 = ops.Graph.init(a, xfm.s);
-            defer g0.deinit();
-            var pending = try pickAt(try g0.sliceAxis(pref_out, 1, prompt_ids.len - 1, prompt_ids.len), 0, arm.temp, arm.seed, xfm.s);
-            solo_toks[0] = pending;
-            var emitted: usize = 1;
-            var carry = solospec_mod.SoloSpecCtx{};
-
-            while (emitted < n_steps) {
-                const anchor_pos = xfm.cache.step;
-                const moe_snap = xfm.moe_seq_offset;
-                const snaps = try a.alloc(transformer_mod.SSMCacheEntrySnapshot, xfm.ssm_entries.?.len);
-                defer {
-                    for (snaps) |*sn| transformer_mod.ssmSnapshotDeinit(sn);
-                    a.free(snaps);
-                }
-                for (xfm.ssm_entries.?, snaps) |*e, *sn| sn.* = transformer_mod.ssmSnapshot(e);
-
-                // Pass 1: bidirectional 1-loop draft using buildDraftEmbeds + SOLOSPEC_ADAPTER_ID.
-                const draft_embeds = try solospec_round.buildDraftEmbeds(a, &xfm, pending, 0, block_size, &carry, xfm.s);
-                defer _ = mlx.mlx_array_free(draft_embeds);
-                var dummy_ids: [block_size]i32 = @splat(@intCast(pending));
-                const draft_ids_arr = mlx.mlx_array_new_data(&dummy_ids, &[_]c_int{ 1, block_size }, 2, .int32);
-                defer _ = mlx.mlx_array_free(draft_ids_arr);
-                var dctx = xfm.defaultCtx();
-                dctx.adapter_id = solospec_mod.SOLOSPEC_ADAPTER_ID;
-                dctx.bidirectional = true;
-                dctx.spec_verify = true;
-                dctx.step_embeds = draft_embeds;
-                const draft_logits = try xfm.forwardWith(&dctx, draft_ids_arr);
-                defer _ = mlx.mlx_array_free(draft_logits);
-                try mlx.check(mlx.mlx_array_eval(draft_logits));
-
-                // Roll back Pass 1 state cleanly before Pass 2 verify.
-                try xfm.cache.truncate(anchor_pos, xfm.s);
-                xfm.moe_seq_offset = moe_snap;
-                for (xfm.ssm_entries.?, snaps) |*e, *sn| {
-                    try transformer_mod.ssmRestore(e, sn);
-                    transformer_mod.ssmFreeSpecCapture(e);
-                }
-
-                // Extract draft argmax proposals from Pass 1, plus branch including the next token so tree commit exercises depth > 1.
-                var draft_p: [block_size - 1]i32 = undefined;
-                {
-                    var gd = ops.Graph.init(a, xfm.s);
-                    defer gd.deinit();
-                    const arg = try gd.argmax(draft_logits, -1, false);
-                    try ops.eval(arg);
-                    const ptr = mlx.mlx_array_data_uint32(arg).?;
-                    for (0..block_size - 1) |i| draft_p[i] = @intCast(ptr[i + 1]);
-                }
-                const tree_parents = [_]i32{ -1, 0, 0, 1, 2 };
-                const tree_tokens = [_]i32{
-                    @intCast(pending),
-                    draft_p[0],
-                    @intCast(serial_toks[emitted]),
-                    draft_p[1],
-                    if (emitted + 1 < n_steps) @intCast(serial_toks[emitted + 1]) else draft_p[2],
-                };
-                const ver_arr = mlx.mlx_array_new_data(&tree_tokens, &[_]c_int{ 1, tree_tokens.len }, 2, .int32);
-                defer _ = mlx.mlx_array_free(ver_arr);
-                var tr = makeTree(&tree_parents);
-                defer {
-                    _ = mlx.mlx_array_free(tr.parents);
-                    _ = mlx.mlx_array_free(tr.attn.depth);
-                    _ = mlx.mlx_array_free(tr.attn.path);
-                }
-
-                // Pass 2: exact 3-loop tree verification at adapter_id = 0.
-                var vctx = xfm.defaultCtx();
-                vctx.tree = &tr;
-                vctx.spec_verify = true;
-                const ver_logits = try xfm.forwardWith(&vctx, ver_arr);
-                defer _ = mlx.mlx_array_free(ver_logits);
-                try mlx.check(mlx.mlx_array_eval(ver_logits));
-
-                // Walk tree greedily/keyed matching target selections and commit accepted path.
-                var path_rows: [tree_tokens.len]u32 = undefined;
-                var n_commit: usize = 0;
-                var cur_node: usize = 0;
-                var next_tok: u32 = 0;
-                while (true) {
-                    path_rows[n_commit] = @intCast(cur_node);
-                    n_commit += 1;
-                    var gv = ops.Graph.init(a, xfm.s);
-                    defer gv.deinit();
-                    const row = try gv.sliceAxis(ver_logits, 1, @intCast(cur_node), @intCast(cur_node + 1));
-                    next_tok = try pickAt(row, emitted, arm.temp, arm.seed, xfm.s);
-                    solo_toks[emitted] = next_tok;
-                    emitted += 1;
-                    if (emitted >= n_steps) break;
-                    // Advance to a matching child if present.
-                    var child: ?usize = null;
-                    for (1..tree_tokens.len) |c_idx| {
-                        if (tree_parents[c_idx] == @as(i32, @intCast(cur_node)) and tree_tokens[c_idx] == @as(i32, @intCast(next_tok))) {
-                            child = c_idx;
-                            break;
-                        }
-                    }
-                    cur_node = child orelse break;
-                }
-                if (n_commit > 1) multi_commit_rounds += 1;
-                try commitPath(&xfm, anchor_pos, path_rows[0..n_commit], xfm.s);
-                pending = next_tok;
+            var gen = try Generator.initWithOptions(io, a, &xfm, &tok, &prompt_u32, n_steps, sp, &.{}, .{
+                .solospec_enabled = true,
+                .solospec = &ss,
+                .drafter_block_size = 6,
+            });
+            defer gen.deinit(a);
+            if (sp.seed != null) try testing.expect(gen.sampling.keyed);
+            while (try gen.nextSoloSpec(a)) |res| {
+                defer a.free(res.tokens);
+                try solo_toks.appendSlice(a, res.tokens);
             }
+            rounds = gen.solospec_attempted;
         }
-        try testing.expect(multi_commit_rounds > 0);
-        try testing.expectEqualSlices(u32, &serial_toks, &solo_toks);
+        try testing.expect(rounds > 0);
+        try testing.expectEqualSlices(u32, &serial_toks, solo_toks.items);
     }
 }

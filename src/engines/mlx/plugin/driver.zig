@@ -1638,13 +1638,13 @@ fn buildRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array, ab
     @memset(row.captured[0..ids.len], .{});
     row.n_captured = ids.len;
     const onepass = ctx.onepass_verify_rows > 0;
-    const mode: abi.Mode = if (capture or ctx.bidirectional or onepass) .verify else if (rows == 1) .decode else if (ctx.spec_verify) .verify else .prefill;
+    const mode: abi.Mode = if (capture or ctx.bidirectional or onepass or ctx.tree != null) .verify else if (rows == 1) .decode else if (ctx.spec_verify) .verify else .prefill;
     // The ANE prefill programs (`--ane-prefill`) serve prompt chunks only.
     row.offload = if (mode == .prefill and xfm.ane_prefill != null) xfm.aneOffload() else null;
     const want_hidden = !head or ctx.capture_hidden != null or ctx.capture_hidden_all != null;
     // A pipeline's cache-only chunk never reads its result, so it never waits for the ring's return (`forwardDistPipeline`).
     const pipelined = if (b.dist_peer) |p| p.mode == .pipeline else false;
-    const drop_logits = head and ctx.no_logits and (module or pipelined) and !capture and !ctx.spec_verify and !ctx.bidirectional and !onepass and !want_hidden;
+    const drop_logits = head and ctx.no_logits and (module or pipelined) and !capture and !ctx.spec_verify and !ctx.bidirectional and !onepass and ctx.tree == null and !want_hidden;
     row.*.rows = rows;
     row.base = base;
     row.head = head;
@@ -1654,7 +1654,7 @@ fn buildRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array, ab
     row.f = .{
         .mode = mode,
         .row_exact = xfm.config.dflash_bound,
-        .logits = if (!head or drop_logits) .none else if (last_row and !capture and !ctx.spec_verify and !ctx.bidirectional and !onepass) .last_row else .all_rows,
+        .logits = if (!head or drop_logits) .none else if (last_row and !capture and !ctx.spec_verify and !ctx.bidirectional and !onepass and ctx.tree == null) .last_row else .all_rows,
         .want_hidden = want_hidden,
         .rows = rows,
         .tokens = .{},

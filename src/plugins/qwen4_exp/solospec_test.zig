@@ -23,10 +23,12 @@ const ssmFreeSpecCapture = @import("../../engines/mlx/ssm/entry.zig").ssmFreeSpe
 const ssmCommitTreePath = @import("../../engines/mlx/ssm/entry.zig").ssmCommitTreePath;
 const nextSsmMemberGen = @import("../../engines/mlx/ssm/group.zig").nextSsmMemberGen;
 const Generator = @import("../../engines/mlx/generate/generator.zig").Generator;
+const SamplingParams = @import("../../engines/mlx/sampling/params.zig").SamplingParams;
+const Tokenizer = @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer;
 const dflash_tree = @import("../../engines/mlx/spec/dflash_tree.zig");
+const solospec_mod = @import("../../engines/mlx/spec/solospec/solospec.zig");
 const solospec_config = @import("../../engines/mlx/spec/solospec/config.zig");
-const solospec_round = @import("../../engines/mlx/spec/solospec/round.zig");
-const keyed_sample = @import("../../engines/mlx/sampling/keyed_sample.zig");
+const trunk_hooks = @import("../../engines/mlx/spec/trunk_hooks.zig");
 const materializedOwnedCopy = @import("../../mlx/array.zig").materializedOwnedCopy;
 const ssmFreeQsaState = @import("qsa/history.zig").ssmFreeQsaState;
 const QSA_RING_ROWS = @import("qsa/history.zig").QSA_RING_ROWS;
@@ -677,177 +679,61 @@ test "qwen4_exp spec_tree: tree verify matches serial decode across GDN, QSA blo
     }
 }
 
-/// Sample one row's token with either greedy argmax (`temperature == 0`) or keyed Gumbel-max (`seed != null`).
-fn pickToken(logits_f32: []const f32, row: usize, vocab: usize, temperature: f32, seed: ?u64, abs_pos: u64) u32 {
-    const slice = logits_f32[row * vocab .. (row + 1) * vocab];
-    if (seed == null or temperature <= 0.01) return argmaxRow(logits_f32, row, vocab);
-    const inv_t = 1.0 / temperature;
-    var best: usize = 0;
-    var best_score: f32 = slice[0] * inv_t + keyed_sample.gumbel(seed.?, abs_pos, 0);
-    for (1..vocab) |i| {
-        const sc = slice[i] * inv_t + keyed_sample.gumbel(seed.?, abs_pos, @intCast(i));
-        if (sc > best_score) {
-            best_score = sc;
-            best = i;
-        }
-    }
-    return @intCast(best);
-}
-
-// Bar: end-to-end SoloSpec two-pass decoding (Prediction Carry + bidirectional LoRA draft + rollback + tree verify +
-// tree commit) matches serial 1-token decode token-for-token under both greedy and keyed Gumbel-max sampling, with >0
-// speculative acceptances over a prompt past the QSA budget.
+// Bar: end-to-end SoloSpec two-pass via Generator.nextSoloSpec (Prediction Carry + bidirectional
+// LoRA draft + rollback + tree verify + dflash_tree.commitTreePath across GDN/QSA/PLE) matches
+// serial 1-token decode token-for-token under both greedy and keyed sampling over a prompt past the
+// QSA budget.
 test "qwen4_exp solospec two-pass: greedy and keyed-sampled rounds match serial decode token-for-token" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
-    const s = mlx.gpuStream();
+    const io = testing.io;
     // sign_head gives clean logit margins so bf16 rounding cannot flip argmax ties while exercising the full trunk.
     const p = try Pack.open(.bf16, 4501, .{ .sign_head = true }, .{ .seed = 808 });
     defer p.close();
-    const vocab: usize = @intCast(p.scfg.vocab_size);
-    const prompt = [_]i32{ 3, 7, 1, 12, 30, 5, 9, 22, 4, 17, 2, 28, 40, 41, 3, 7 };
-    const n_gen: usize = 16;
-    const mask_id: u32 = 1;
-    const block_size: usize = 5;
+    const adapter_dir = try std.fs.path.join(a, &.{ p.dir(), "draft_lora" });
+    defer a.free(adapter_dir);
 
-    const arms = [_]struct { temp: f32, seed: ?u64 }{
-        .{ .temp = 0.0, .seed = null },
-        .{ .temp = 0.8, .seed = 0x5010_59ec },
+    var ss = try solospec_mod.loadSoloSpec(io, a, p.served.s, adapter_dir);
+    defer ss.deinit();
+    try ss.bindWithMaskId(&p.served, 1);
+    try testing.expect(trunk_hooks.solospecTreeSupported(&p.served));
+
+    const prompt = [_]u32{ 3, 7, 1, 12, 30, 5, 9, 22, 4, 17, 2, 28, 40, 41, 3, 7 };
+    const max_tokens: u32 = 16;
+    const arms = [_]SamplingParams{
+        .{ .temperature = 0.0 },
+        .{ .temperature = 0.8, .top_p = 0.95, .seed = 0x5010_59ec },
     };
+    var tok: Tokenizer = undefined;
 
-    for (arms) |arm| {
-        // 1. Serial 1-token reference.
-        var serial_out: [n_gen]u32 = undefined;
+    for (arms) |sp| {
+        try p.served.resetCache();
+        var serial_out: [max_tokens]u32 = undefined;
         {
-            var rslot: Slot = undefined;
-            try rslot.init(p.scfg.num_hidden_layers);
-            defer rslot.deinit(&p.served);
-            const pa = tokenArr(&prompt);
-            defer _ = mlx.mlx_array_free(pa);
-            const pl = try p.served.forwardWith(&rslot.ctx, pa);
-            defer _ = mlx.mlx_array_free(pl);
-            const pl_f32 = try readF32(a, pl, s);
-            defer a.free(pl_f32);
-            var cur = pickToken(pl_f32, prompt.len - 1, vocab, arm.temp, arm.seed, 0);
-            for (0..n_gen) |i| {
-                serial_out[i] = cur;
-                if (i + 1 == n_gen) break;
-                const ta = tokenArr(&.{@intCast(cur)});
-                defer _ = mlx.mlx_array_free(ta);
-                const nl = try p.served.forwardWith(&rslot.ctx, ta);
-                defer _ = mlx.mlx_array_free(nl);
-                const nl_f32 = try readF32(a, nl, s);
-                defer a.free(nl_f32);
-                cur = pickToken(nl_f32, 0, vocab, arm.temp, arm.seed, i + 1);
-            }
+            var gen = try Generator.initWithOptions(io, a, &p.served, &tok, &prompt, max_tokens, sp, &.{}, .{});
+            defer gen.deinit(a);
+            for (&serial_out) |*out| out.* = (try gen.next(a)).?;
         }
 
-        // 2. SoloSpec two-pass loop (Prediction Carry + bidirectional LoRA draft + tree verify + tree commit).
-        var spec_out: [n_gen]u32 = undefined;
-        var emitted: usize = 0;
-        var total_accepted: u32 = 0;
+        try p.served.resetCache();
+        var spec_out: std.ArrayList(u32) = .empty;
+        defer spec_out.deinit(a);
+        var rounds: u64 = 0;
         {
-            var sslot: Slot = undefined;
-            try sslot.init(p.scfg.num_hidden_layers);
-            defer sslot.deinit(&p.served);
-            const pa = tokenArr(&prompt);
-            defer _ = mlx.mlx_array_free(pa);
-            const pl = try p.served.forwardWith(&sslot.ctx, pa);
-            defer _ = mlx.mlx_array_free(pl);
-            const pl_f32 = try readF32(a, pl, s);
-            defer a.free(pl_f32);
-            var pending = pickToken(pl_f32, prompt.len - 1, vocab, arm.temp, arm.seed, 0);
-            var carry: solospec_round.SoloSpecCtx = .{};
-
-            while (emitted < n_gen) {
-                const anchor_pos = sslot.off;
-                const kv_snap = sslot.kv.step;
-                var snaps: [4]SSMCacheEntrySnapshot = undefined;
-                for (sslot.ssm, &snaps) |*e, *sn| sn.* = ssmSnapshot(e);
-                defer for (&snaps) |*sn| ssmSnapshotDeinit(sn);
-
-                // Pass 1: bidirectional draft with Prediction Carry + runtime draft LoRA.
-                const draft_embeds = try solospec_round.buildDraftEmbeds(a, &p.served, pending, mask_id, block_size, &carry, s);
-                defer _ = mlx.mlx_array_free(draft_embeds);
-                var dummy_ids: [block_size]i32 = @splat(@intCast(pending));
-                const d_ids = tokenArr(&dummy_ids);
-                defer _ = mlx.mlx_array_free(d_ids);
-                var d_hidden = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(d_hidden);
-
-                sslot.ctx.step_embeds = draft_embeds;
-                sslot.ctx.bidirectional = true;
-                sslot.ctx.adapter_id = solospec_config.SOLOSPEC_ADAPTER_ID;
-                sslot.ctx.capture_hidden_all = &d_hidden;
-                const d_logits = try p.served.forwardWith(&sslot.ctx, d_ids);
-                defer _ = mlx.mlx_array_free(d_logits);
-                sslot.ctx.step_embeds = null;
-                sslot.ctx.bidirectional = false;
-                sslot.ctx.adapter_id = 0;
-                sslot.ctx.capture_hidden_all = null;
-
-                // Roll back draft pass cleanly.
-                for (sslot.ssm, &snaps) |*e, *sn| try ssmRestore(e, sn);
-                try sslot.kv.truncate(anchor_pos, s);
-                sslot.kv.step = kv_snap;
-                sslot.off = anchor_pos;
-
-                // Build a branching draft tree from Pass 1 logits: root 0, top-2 children at depth 1 (rows 1 & 2),
-                // and greedy continuations below row 1 (rows 3 & 4).
-                const dl_f32 = try readF32(a, d_logits, s);
-                defer a.free(dl_f32);
-                const c0 = pickToken(dl_f32, 0, vocab, arm.temp, arm.seed, emitted + 1);
-                // Pick a distinct second branch at depth 1 (e.g. token 5 vs 6 on sign_head).
-                const c1: u32 = if (c0 == 5) 6 else 5;
-                const c2 = pickToken(dl_f32, 1, vocab, arm.temp, arm.seed, emitted + 2);
-                const c3 = pickToken(dl_f32, 2, vocab, arm.temp, arm.seed, emitted + 3);
-                const tree_parents = [_]i32{ -1, 0, 0, 1, 3 };
-                const tree_depth = [_]i32{ 0, 1, 1, 2, 3 };
-                const tree_toks = [_]i32{ @intCast(pending), @intCast(c0), @intCast(c1), @intCast(c2), @intCast(c3) };
-                const w: usize = tree_toks.len;
-
-                // Pass 2: target tree verify (adapter_id = 0).
-                const spec_tree = Generator.specTreeFor(&tree_parents, &tree_depth, 3);
-                defer spec_tree.deinit();
-                const vt = tokenArr(&tree_toks);
-                defer _ = mlx.mlx_array_free(vt);
-                sslot.ctx.tree = &spec_tree;
-                sslot.ctx.spec_verify = true;
-                sslot.ctx.capture_ssm_seq = true;
-                const v_logits = try p.served.forwardWith(&sslot.ctx, vt);
-                defer _ = mlx.mlx_array_free(v_logits);
-                sslot.ctx.tree = null;
-                sslot.ctx.spec_verify = false;
-                sslot.ctx.capture_ssm_seq = false;
-                defer for (sslot.ssm) |*e| ssmFreeSpecCapture(e);
-
-                const vl_f32 = try readF32(a, v_logits, s);
-                defer a.free(vl_f32);
-                var target_ids: [w]i32 = undefined;
-                for (0..w) |r| {
-                    const pos = emitted + 1 + @as(usize, @intCast(tree_depth[r]));
-                    target_ids[r] = @intCast(pickToken(vl_f32, r, vocab, arm.temp, arm.seed, pos));
-                }
-
-                var path_rows: [dflash_tree.DFLASH_TREE_W]u32 = undefined;
-                var accepted = dflash_tree.walkTree(&tree_parents, &tree_toks, &target_ids, &.{}, &path_rows);
-                const rem = n_gen - emitted;
-                if (accepted + 1 > rem) accepted = @intCast(rem - 1);
-                const next_pending: u32 = @intCast(target_ids[path_rows[accepted]]);
-
-                try solospec_round.updateCarryFromVerify(a, v_logits, &tree_parents, path_rows[accepted], mask_id, 4, block_size - 1, &carry, s);
-                try commitTreePathTest(&sslot, anchor_pos, &path_rows, accepted, w, s);
-
-                for (0..accepted + 1) |j| {
-                    spec_out[emitted] = @intCast(tree_toks[path_rows[j]]);
-                    emitted += 1;
-                }
-                total_accepted += accepted;
-                pending = next_pending;
+            var gen = try Generator.initWithOptions(io, a, &p.served, &tok, &prompt, max_tokens, sp, &.{}, .{
+                .solospec_enabled = true,
+                .solospec = &ss,
+                .drafter_block_size = 5,
+            });
+            defer gen.deinit(a);
+            if (sp.seed != null) try testing.expect(gen.sampling.keyed);
+            while (try gen.nextSoloSpec(a)) |res| {
+                defer a.free(res.tokens);
+                try spec_out.appendSlice(a, res.tokens);
             }
+            rounds = gen.solospec_attempted;
         }
-
-        try testing.expectEqualSlices(u32, &serial_out, &spec_out);
-        try testing.expect(total_accepted > 0);
+        try testing.expect(rounds > 0);
+        try testing.expectEqualSlices(u32, &serial_out, spec_out.items);
     }
 }

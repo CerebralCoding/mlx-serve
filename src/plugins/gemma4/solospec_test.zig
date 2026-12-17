@@ -16,10 +16,10 @@ const lora = @import("../../sdk/weights/lora.zig");
 const Linear = @import("../../sdk/bases/blocks/linear.zig").Linear;
 const Transformer = @import("../../engines/mlx/transformer.zig").Transformer;
 const Generator = @import("../../engines/mlx/generate/generator.zig").Generator;
-const dflash_tree = @import("../../engines/mlx/spec/dflash_tree.zig");
+const SamplingParams = @import("../../engines/mlx/sampling/params.zig").SamplingParams;
+const Tokenizer = @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer;
 const solospec_mod = @import("../../engines/mlx/spec/solospec/solospec.zig");
-const keyed_sample = @import("../../engines/mlx/sampling/keyed_sample.zig");
-const verify_mod = @import("../../engines/mlx/spec/verify.zig");
+const trunk_hooks = @import("../../engines/mlx/spec/trunk_hooks.zig");
 
 const testing = std.testing;
 const Array = mlx.mlx_array;
@@ -634,218 +634,19 @@ test "gemma4 solospec: MoE top-4 draft routing fires only on bidirectional draft
     try testing.expectEqualSlices(f32, bare_causal8, after_verify);
 }
 
-fn sampleRow(xfm: *const Transformer, logits: Array, pos: u32, keyed: ?keyed_sample.Params) !u32 {
-    if (keyed) |kp| {
-        const positions = [_]u32{pos};
-        const tok = try keyed_sample.sample(logits, kp, &positions, xfm.s);
-        defer _ = mlx.mlx_array_free(tok);
-        try mlx.check(mlx.mlx_array_eval(tok));
-        const ptr = mlx.mlx_array_data_uint32(tok) orelse return error.MlxError;
-        return ptr[0];
-    }
-    var targets = try verify_mod.verifyArgmax(logits, null, xfm.s);
-    defer targets.deinit();
-    try mlx.check(mlx.mlx_array_eval(targets.lazy()));
-    const ids = try targets.ids(1);
-    return @intCast(ids[0]);
-}
-
-/// Two-pass SoloSpec decode loop (Pass 1: Prediction Carry + bidirectional LoRA draft + KV rollback;
-/// Pass 2: marginal best-first tree verify with adapter off + walkTree + KV compaction + carry update).
-fn runTwoPassSoloSpec(
-    a: std.mem.Allocator,
-    xfm: *Transformer,
-    prompt: []const i32,
-    max_tokens: usize,
-    block_size: usize,
-    keyed: ?keyed_sample.Params,
-) !struct { tokens: []u32, rounds: usize, saw_carry: bool } {
-    try xfm.resetCache();
-    var ctx = xfm.defaultCtx();
-    const parr = mlx.mlx_array_new_data(prompt.ptr, &[_]c_int{ 1, @intCast(prompt.len) }, 2, .int32);
-    defer _ = mlx.mlx_array_free(parr);
-    const plg = try xfm.forwardWith(&ctx, parr);
-    defer _ = mlx.mlx_array_free(plg);
-    const p_sh = mlx.getShape(plg);
-    var last_p = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(last_p);
-    try mlx.check(mlx.mlx_slice(&last_p, plg, &[_]c_int{ 0, p_sh[1] - 1, 0 }, 3, &[_]c_int{ 1, p_sh[1], p_sh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, xfm.s));
-
-    var out: std.ArrayList(u32) = .empty;
-    errdefer out.deinit(a);
-    var pending: u32 = try sampleRow(xfm, last_p, @intCast(prompt.len), keyed);
-    var carry: solospec_mod.round.SoloSpecCtx = .{};
-    var rounds: usize = 0;
-    var saw_carry = false;
-
-    const d = block_size - 1;
-    const k: usize = 8;
-    const mask_id: u32 = 0;
-
-    while (out.items.len < max_tokens) {
-        const remaining = max_tokens - out.items.len;
-        if (remaining == 1) {
-            try out.append(a, pending);
-            break;
-        }
-        if (carry.carry_len > 0) saw_carry = true;
-        const anchor = ctx.cache.step;
-
-        // Pass 1: build carry-seeded draft embeddings scaled by xfm.emb_scale, run bidirectional draft with LoRA on.
-        const raw_embeds = try solospec_mod.round.buildDraftEmbeds(a, xfm, pending, mask_id, block_size, &carry, xfm.s);
-        defer _ = mlx.mlx_array_free(raw_embeds);
-        var draft_embeds = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(draft_embeds);
-        if (xfm.emb_scale) |es| {
-            try mlx.check(mlx.mlx_multiply(&draft_embeds, raw_embeds, es, xfm.s));
-        } else {
-            try mlx.check(mlx.mlx_array_set(&draft_embeds, raw_embeds));
-        }
-        var dummy_ids: [solospec_mod.config.MAX_BLOCK_SIZE]i32 = @splat(@intCast(pending));
-        const darr = mlx.mlx_array_new_data(&dummy_ids, &[_]c_int{ 1, @intCast(block_size) }, 2, .int32);
-        defer _ = mlx.mlx_array_free(darr);
-
-        const draft_lg = blk: {
-            ctx.adapter_id = DRAFT_ID;
-            ctx.bidirectional = true;
-            ctx.step_embeds = draft_embeds;
-            defer {
-                ctx.adapter_id = 0;
-                ctx.bidirectional = false;
-                ctx.step_embeds = null;
-            }
-            break :blk try xfm.forwardWith(&ctx, darr);
-        };
-        defer _ = mlx.mlx_array_free(draft_lg);
-        try ctx.cache.truncate(anchor, xfm.s);
-        ctx.moe_seq_offset.* = anchor;
-
-        // Build best-first marginal tree from draft rows 1..block_size-1.
-        const dl_f32 = try readF32(a, draft_lg, xfm.s);
-        defer a.free(dl_f32);
-        const draft_ids = try a.alloc(i32, d * k);
-        defer a.free(draft_ids);
-        const draft_lp = try a.alloc(f32, d * k);
-        defer a.free(draft_lp);
-        for (0..d) |r| {
-            const row = dl_f32[(r + 1) * VOCAB .. (r + 2) * VOCAB];
-            var max_v: f64 = -std.math.inf(f64);
-            for (row, 0..) |v, vid| if (vid != mask_id) {
-                max_v = @max(max_v, @as(f64, v));
-            };
-            var sum_e: f64 = 0;
-            for (row, 0..) |v, vid| if (vid != mask_id) {
-                sum_e += @exp(@as(f64, v) - max_v);
-            };
-            const lse = max_v + @log(sum_e);
-            var used: [VOCAB]bool = @splat(false);
-            used[mask_id] = true;
-            for (0..k) |j| {
-                var best_id: usize = 0;
-                var best_val: f32 = -std.math.inf(f32);
-                for (row, 0..) |v, vid| if (!used[vid] and v > best_val) {
-                    best_val = v;
-                    best_id = vid;
-                };
-                used[best_id] = true;
-                draft_ids[r * k + j] = @intCast(best_id);
-                draft_lp[r * k + j] = @floatCast(@as(f64, best_val) - lse);
-            }
-        }
-        // W <= 8 keeps 4-bit affine projections in MLX's per-row qmv path (gemma4 is not row_exact).
-        const max_nodes = @min(@as(usize, 7), remaining - 1);
-        const tree = try solospec_mod.litetree.bestFirstMarginalTree(a, draft_ids, draft_lp, d, k, pending, max_nodes);
-
-        // Pass 2: base-trunk tree verification (adapter_id = 0).
-        const w = tree.w;
-        const spec_tree = Generator.specTreeFor(tree.parents[0..w], tree.depth[0..w], tree.max_depth);
-        defer spec_tree.deinit();
-        const varr = mlx.mlx_array_new_data(&tree.toks, &[_]c_int{ 1, @intCast(w) }, 2, .int32);
-        defer _ = mlx.mlx_array_free(varr);
-        ctx.tree = &spec_tree;
-        ctx.spec_verify = true;
-        const vlg = try xfm.forwardWith(&ctx, varr);
-        ctx.tree = null;
-        ctx.spec_verify = false;
-        defer _ = mlx.mlx_array_free(vlg);
-
-        var ver_ids: [dflash_tree.DFLASH_TREE_W]i32 = undefined;
-        if (keyed) |kp| {
-            var pos_buf: [dflash_tree.DFLASH_TREE_W]u32 = undefined;
-            for (0..w) |r| pos_buf[r] = @intCast(prompt.len + out.items.len + 1 + @as(usize, @intCast(tree.depth[r])));
-            const toks = try keyed_sample.sample(vlg, kp, pos_buf[0..w], xfm.s);
-            defer _ = mlx.mlx_array_free(toks);
-            try mlx.check(mlx.mlx_array_eval(toks));
-            const ptr = mlx.mlx_array_data_uint32(toks) orelse return error.MlxError;
-            for (0..w) |r| ver_ids[r] = @intCast(ptr[r]);
-        } else {
-            var targets = try verify_mod.verifyArgmax(vlg, null, xfm.s);
-            defer targets.deinit();
-            try mlx.check(mlx.mlx_array_eval(targets.lazy()));
-            const ids = try targets.ids(w);
-            @memcpy(ver_ids[0..w], ids[0..w]);
-        }
-
-        var path_rows: [dflash_tree.DFLASH_TREE_W]u32 = undefined;
-        var accepted = dflash_tree.walkTree(tree.parents[0..w], tree.toks[0..w], ver_ids[0..w], &.{}, &path_rows);
-        accepted = verify_mod.capAcceptedForTokenBudget(accepted, @intCast(out.items.len), @intCast(max_tokens));
-        const next_pending: u32 = @intCast(ver_ids[path_rows[accepted]]);
-
-        try solospec_mod.round.updateCarryFromVerify(a, vlg, tree.parents[0..w], path_rows[accepted], mask_id, 4, d, &carry, xfm.s);
-
-        const n_commit: usize = 1 + @as(usize, accepted);
-        var moved = false;
-        for (1..n_commit) |j| if (path_rows[j] != j) {
-            moved = true;
-        };
-        if (moved) try ctx.cache.compactRows(anchor, path_rows[1..n_commit], xfm.s);
-        try ctx.cache.truncate(anchor + n_commit, xfm.s);
-        ctx.moe_seq_offset.* = anchor + n_commit;
-
-        for (0..n_commit) |j| try out.append(a, @intCast(tree.toks[path_rows[j]]));
-        pending = next_pending;
-        rounds += 1;
-    }
-    return .{ .tokens = try out.toOwnedSlice(a), .rounds = rounds, .saw_carry = saw_carry };
-}
-
-fn runSerialDecode(a: std.mem.Allocator, xfm: *Transformer, prompt: []const i32, max_tokens: usize, keyed: ?keyed_sample.Params) ![]u32 {
-    try xfm.resetCache();
-    var ctx = xfm.defaultCtx();
-    const parr = mlx.mlx_array_new_data(prompt.ptr, &[_]c_int{ 1, @intCast(prompt.len) }, 2, .int32);
-    defer _ = mlx.mlx_array_free(parr);
-    const plg = try xfm.forwardWith(&ctx, parr);
-    defer _ = mlx.mlx_array_free(plg);
-    const p_sh = mlx.getShape(plg);
-    var last_p = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(last_p);
-    try mlx.check(mlx.mlx_slice(&last_p, plg, &[_]c_int{ 0, p_sh[1] - 1, 0 }, 3, &[_]c_int{ 1, p_sh[1], p_sh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, xfm.s));
-
-    const out = try a.alloc(u32, max_tokens);
-    errdefer a.free(out);
-    var pending = try sampleRow(xfm, last_p, @intCast(prompt.len), keyed);
-    for (0..max_tokens) |i| {
-        out[i] = pending;
-        if (i + 1 == max_tokens) break;
-        const one = [_]i32{@intCast(pending)};
-        const oarr = mlx.mlx_array_new_data(&one, &[_]c_int{ 1, 1 }, 2, .int32);
-        defer _ = mlx.mlx_array_free(oarr);
-        const olg = try xfm.forwardWith(&ctx, oarr);
-        defer _ = mlx.mlx_array_free(olg);
-        pending = try sampleRow(xfm, olg, @intCast(prompt.len + i + 1), keyed);
-    }
-    return out;
-}
-
-// Bar: end-to-end SoloSpec two-pass (Prediction Carry + bidirectional LoRA draft + tree verify + KV compaction)
-// reproduces serial greedy and keyed-sampled decode token-for-token on dense 31B and MoE 26B-A4B packs.
+// Bar: end-to-end SoloSpec two-pass via Generator.nextSoloSpec (Prediction Carry + emb_scale +
+// bidirectional LoRA draft + tree verify + KV compaction) reproduces serial greedy and keyed-sampled
+// decode token-for-token on dense 31B and MoE 26B-A4B packs.
 test "gemma4 solospec: two-pass Prediction Carry + tree verify matches serial greedy and keyed-sampled token-for-token" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const prompt = [_]i32{ 5, 9, 13, 17, 21, 25 };
-    const max_tokens: usize = 12;
-    const sampled: keyed_sample.Params = .{ .seed = 42, .temperature = 0.8, .top_p = 0.95, .top_k = 64 };
+    const prompt = [_]u32{ 5, 9, 13, 17, 21, 25 };
+    const max_tokens: u32 = 12;
+    const arms = [_]SamplingParams{
+        .{ .temperature = 0.0 },
+        .{ .temperature = 0.8, .top_p = 0.95, .top_k = 64, .seed = 42 },
+    };
 
     const Case = enum { dense31b, a4b };
     inline for (.{ Case.dense31b, Case.a4b }) |kind| {
@@ -883,20 +684,42 @@ test "gemma4 solospec: two-pass Prediction Carry + tree verify matches serial gr
         var lp = try LoadedPack.open(&p, json, adapter_dir);
         defer lp.close();
 
-        // 1. Greedy equivalence.
-        const serial_g = try runSerialDecode(a, &lp.xfm, &prompt, max_tokens, null);
-        defer a.free(serial_g);
-        const ss_g = try runTwoPassSoloSpec(a, &lp.xfm, &prompt, max_tokens, 6, null);
-        defer a.free(ss_g.tokens);
-        try testing.expect(ss_g.rounds > 0 and ss_g.saw_carry);
-        try testing.expectEqualSlices(u32, serial_g, ss_g.tokens);
+        var ss = try solospec_mod.loadSoloSpec(io, a, lp.xfm.s, adapter_dir);
+        defer ss.deinit();
+        try ss.bindWithMaskId(&lp.xfm, 0);
+        try testing.expect(trunk_hooks.solospecTreeSupported(&lp.xfm));
 
-        // 2. Keyed-sampled equivalence (temp=0.8, top_p=0.95, top_k=64, seed=42).
-        const serial_s = try runSerialDecode(a, &lp.xfm, &prompt, max_tokens, sampled);
-        defer a.free(serial_s);
-        const ss_s = try runTwoPassSoloSpec(a, &lp.xfm, &prompt, max_tokens, 6, sampled);
-        defer a.free(ss_s.tokens);
-        try testing.expect(ss_s.rounds > 0 and ss_s.saw_carry);
-        try testing.expectEqualSlices(u32, serial_s, ss_s.tokens);
+        var tok: Tokenizer = undefined;
+        for (arms) |sp| {
+            try lp.xfm.resetCache();
+            var serial_out: [max_tokens]u32 = undefined;
+            {
+                var gen = try Generator.initWithOptions(io, a, &lp.xfm, &tok, &prompt, max_tokens, sp, &.{}, .{});
+                defer gen.deinit(a);
+                for (&serial_out) |*out| out.* = (try gen.next(a)).?;
+            }
+
+            try lp.xfm.resetCache();
+            var ss_out: std.ArrayList(u32) = .empty;
+            defer ss_out.deinit(a);
+            var rounds: u64 = 0;
+            {
+                // drafter_block_size=6 keeps W <= 6 <= 8 so 4-bit affine stays in MLX's per-row qmv path.
+                var gen = try Generator.initWithOptions(io, a, &lp.xfm, &tok, &prompt, max_tokens, sp, &.{}, .{
+                    .solospec_enabled = true,
+                    .solospec = &ss,
+                    .drafter_block_size = 6,
+                });
+                defer gen.deinit(a);
+                if (sp.seed != null) try testing.expect(gen.sampling.keyed);
+                while (try gen.nextSoloSpec(a)) |res| {
+                    defer a.free(res.tokens);
+                    try ss_out.appendSlice(a, res.tokens);
+                }
+                rounds = gen.solospec_attempted;
+            }
+            try testing.expect(rounds > 0);
+            try testing.expectEqualSlices(u32, &serial_out, ss_out.items);
+        }
     }
 }
