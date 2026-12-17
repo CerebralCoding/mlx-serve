@@ -29,6 +29,7 @@ const streamed = @import("../../sdk/weights/streamed.zig");
 const ld = @import("../qwen3/load.zig");
 const qwen3 = @import("../qwen3/plugin.zig");
 pub const config = @import("config.zig");
+pub const loopres = @import("loopres.zig");
 const mtp = @import("mtp.zig");
 
 pub const plugin = config.plugin;
@@ -46,6 +47,8 @@ pub const Dense = bases.Decoder(.{
     .seam = b.seam.AddNorm,
     .head = b.head.LmHead,
 });
+
+pub const LoopedDense = loopres.Looped(Dense);
 
 pub const Moe = bases.Decoder(.{
     .embed = b.embed.TableEmbed,
@@ -117,6 +120,7 @@ pub const Loaded = struct {
     body: union(enum) {
         none,
         dense: struct { base: bases.Model(Dense), layers: []Dense.Layer },
+        looped: struct { base: bases.Model(LoopedDense), layers: []Dense.Layer },
         moe: struct { base: bases.Model(Moe), layers: []Moe.Layer },
         prism: struct { base: bases.Model(Prism), layers: []Prism.Layer },
     } = .none,
@@ -139,6 +143,11 @@ pub const Loaded = struct {
         if (m.experts) |*x| x.close();
         switch (m.body) {
             .none => {},
+            .looped => |*d| {
+                d.base.weights.router.deinit();
+                gpa.free(d.layers);
+                d.base.shared.deinit();
+            },
             inline .dense, .moe, .prism => |*d| {
                 gpa.free(d.layers);
                 d.base.shared.deinit();
@@ -251,6 +260,26 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         d.base.weights = try trunk(Prism, m, &r, c, d.layers);
         try bindRotations(m.rht.?, &d.base.weights, d.layers, r.neg_scale, s);
         if (lora.launchFor(ctx.model_dir.slice()).any()) try attachLora(Prism, m, d.layers, ctx.model_dir.slice(), act, s);
+    } else if (c.loopres) |lr| {
+        const layers = try gpa.alloc(Dense.Layer, c.num_hidden_layers);
+        errdefer gpa.free(layers);
+        for (layers, 0..) |*L, i| {
+            try layerCommon(Dense, m, &r, c, L, @intCast(i), s);
+            L.mlp = try denseMlp(m, &r, c, i);
+        }
+        const tw = try trunk(Dense, m, &r, c, layers);
+        var router = try loopres.Router.load(ctx.model_dir.slice(), c, lr, s);
+        errdefer router.deinit();
+        m.body = .{ .looped = .{
+            .base = .{
+                .weights = .{ .trunk = tw, .router = router },
+                .shared = shared,
+                .a = gpa,
+                .s = s,
+                .placeholders = ctx.parsed.placeholder_ids,
+            },
+            .layers = layers,
+        } };
     } else {
         m.body = .{ .dense = .{ .base = .{ .weights = undefined, .shared = shared, .a = gpa, .s = s, .placeholders = ctx.parsed.placeholder_ids }, .layers = try gpa.alloc(Dense.Layer, c.num_hidden_layers) } };
         const d = &m.body.dense;
@@ -641,6 +670,10 @@ pub fn trunkWeight(mp: *anyopaque, which: abi.TrunkWeight, out: *quant_abi.Weigh
     const m: *Loaded = @ptrCast(@alignCast(mp));
     return switch (m.body) {
         .none => Verdict.refuse(.failed, "qwen3_5: not loaded"),
+        .looped => |*d| ld.trunkWeight(switch (which) {
+            .embed => &d.base.weights.trunk.embed.table,
+            .head => &d.base.weights.trunk.head,
+        }, out),
         inline .dense, .moe, .prism => |*d| ld.trunkWeight(switch (which) {
             .embed => &d.base.weights.embed.table,
             .head => &d.base.weights.head,
@@ -654,7 +687,7 @@ pub fn layerWeight(mp: *anyopaque, layer: u32, which: abi.LayerWeight, out: *qua
     const none = Verdict.refuse(.unsupported, "qwen3_5: the layer has no such projection");
     const l: *const Linear = switch (m.body) {
         .none => return Verdict.refuse(.failed, "qwen3_5: not loaded"),
-        inline .dense, .moe, .prism => |*d| blk: {
+        inline .dense, .looped, .moe, .prism => |*d| blk: {
             if (layer >= d.layers.len) return none;
             const L = &d.layers[layer];
             break :blk switch (which) {
@@ -683,6 +716,7 @@ fn headLoad(mp: *anyopaque, ctx: *const abi.LoadCtx) callconv(.c) Verdict {
     if (m.head != null) return .ok;
     const embed = switch (m.body) {
         .none => return Verdict.refuse(.failed, "qwen3_5: not loaded"),
+        .looped => |*d| &d.base.weights.trunk.embed.table,
         inline .dense, .moe, .prism => |*d| &d.base.weights.embed.table,
     };
     m.head = mtp.load(config.of(ctx.parsed), embed, .{ .freqs = m.rope_freqs, .mscale = m.rope_mscale }, ctx.model_dir.slice(), .{ .ctx = ctx.stream.ctx }) catch |e| return ld.failed(e);
@@ -744,6 +778,7 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     return switch (m.body) {
         .none => Verdict.refuse(.failed, "qwen3_5: not loaded"),
         .dense => |*d| run_mod.tableForward(Dense, &d.base, f, out),
+        .looped => |*d| run_mod.tableForward(LoopedDense, &d.base, f, out),
         .moe => |*e| run_mod.tableForward(Moe, &e.base, f, out),
         .prism => |*d| run_mod.tableForward(Prism, &d.base, f, out),
     };
@@ -824,6 +859,7 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
 
 test {
     _ = config;
+    _ = loopres;
 }
 
 test "qwen3_5: int8_prefill is on by default for a tiled dense trunk, opt-in on Prism, and the setting wins" {

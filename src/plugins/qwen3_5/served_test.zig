@@ -1184,3 +1184,160 @@ test "qwen3_5 served: a folded prompt tail's checkpoint restores, and the next t
     try testing.expectEqualSlices(u8, std.mem.asBytes(&cold), std.mem.asBytes(&warm));
     try testing.expectEqualSlices(u32, &want, &got);
 }
+
+// Bar: a LoopRes pack served through `model.parseConfig` + `driver.load` expands visits, serves whole/chunked/batched
+// forwards consistently, and populates DFlash physical-layer captures (with `loop_end - 1` captured post-`exit_attn`).
+test "qwen3_5 served: LoopRes pack loads through driver, matches chunked vs whole and batched vs solo, and captures DFlash layers" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const s = fixture.stream();
+
+    var pk = fixture.Pack.init(0x100b);
+    defer pk.deinit();
+    try pack.writePack(&pk, false, true, 8);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    try pk.save(dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = pack.config(false, true, 8) });
+    try tmp.dir.createDirPath(io, "loopres_adapter");
+    const adapter_cfg =
+        \\{"loop_start":2,"loop_end":4,"state_policy":"A_FULL","kv_policy":"a_full","num_loops":2,
+        \\ "max_loops":3,"lora_rank":0,"gate_lora_rank":0,"coda_lora_rank":0,"mixer_type":"loopres",
+        \\ "loopres_granularity":"superblock","loopres_window":2,"loopres_include_prelude":true,
+        \\ "loopres_query_rank":16,"loopres_exit_attn":true,"loopres_num_heads":4}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "loopres_adapter/adapter_config.json", .data = adapter_cfg });
+
+    // Write the 23-style LoopRes adapter safetensors (1 superblock + exit_attn = 2 sites, max_loops=3 => 4 key ids).
+    {
+        const D: usize = 256;
+        const H: usize = 4;
+        const rank: usize = 16;
+        const sites: usize = 2;
+        const key_ids: usize = 4;
+        const pass_slots: usize = 2;
+        var tensors: std.ArrayList(sdk.fixture.Tensor) = .empty;
+        defer {
+            for (tensors.items) |t| a.free(t.data);
+            tensors.deinit(a);
+        }
+        try tensors.append(a, .{ .name = "loopres.norm_key.weight", .shape = &.{D}, .data = try sdk.fixture.randomF32(a, 11, D, 0.2) });
+        try tensors.append(a, .{ .name = "loopres.norm_query.weight", .shape = &.{D}, .data = try sdk.fixture.randomF32(a, 12, D, 0.2) });
+        try tensors.append(a, .{ .name = "loopres.k_loop", .shape = &.{ key_ids, D }, .data = try sdk.fixture.randomF32(a, 13, key_ids * D, 0.2) });
+        try tensors.append(a, .{ .name = "loopres.w_pseudo", .shape = &.{ pass_slots, sites, D }, .data = try sdk.fixture.randomF32(a, 14, pass_slots * sites * D, 0.2) });
+        try tensors.append(a, .{ .name = "loopres.rel_bias", .shape = &.{ sites, H, key_ids }, .data = try sdk.fixture.randomF32(a, 15, sites * H * key_ids, 0.5) });
+        try tensors.append(a, .{ .name = "loopres.A_q.0", .shape = &.{ rank, D }, .data = try sdk.fixture.randomF32(a, 16, rank * D, 0.1) });
+        try tensors.append(a, .{ .name = "loopres.B_q.0", .shape = &.{ D, rank }, .data = try sdk.fixture.randomF32(a, 17, D * rank, 0.1) });
+        try tensors.append(a, .{ .name = "loopres.A_q.1", .shape = &.{ rank, D }, .data = try sdk.fixture.randomF32(a, 18, rank * D, 0.1) });
+        try tensors.append(a, .{ .name = "loopres.B_q.1", .shape = &.{ D, rank }, .data = try sdk.fixture.randomF32(a, 19, D * rank, 0.1) });
+        const st_bytes = try sdk.fixture.safetensors(a, tensors.items);
+        defer a.free(st_bytes);
+        try tmp.dir.writeFile(io, .{ .sub_path = "loopres_adapter/adapter.safetensors", .data = st_bytes });
+    }
+
+    var cfg = try model.parseConfig(io, a, dir);
+    defer cfg.deinit(a);
+    try testing.expectEqual(@as(u32, 6), cfg.num_hidden_layers);
+    try testing.expectEqual(@as(u32, 3), cfg.attnCacheLayerCount());
+    try testing.expectEqual(@as(u32, 2), cfg.full_attention_interval);
+
+    var xfm = try driver.load(io, a, &cfg, dir, s);
+    defer xfm.deinit();
+
+    // 1. Whole 6-token prompt vs chunked 3+3 prefill, with DFlash physical layer captures [0, 1, 2, 3].
+    const prompt_i32 = [_]i32{ 5, 19, 42, 7, 88, 13 };
+    const prompt = [_]u32{ 5, 19, 42, 7, 88, 13 };
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+
+    var l_whole: Lane = undefined;
+    try l_whole.init(&xfm);
+    defer l_whole.deinit();
+    var cap_ids = [_]u32{ 0, 1, 2, 3 };
+    var cap_out: [4]Array = undefined;
+    for (&cap_out) |*c| c.* = mlx.mlx_array_new();
+    defer for (cap_out) |c| if (c.ctx != null) {
+        _ = mlx.mlx_array_free(c);
+    };
+    var cl: CaptureLayers = .{ .ids = &cap_ids, .out = &cap_out };
+    l_whole.ctx.capture_layers = &cl;
+    const whole = try g.adopt(try xfm.forwardWith(&l_whole.ctx, try fixture.tokens(&g, &prompt_i32)));
+    l_whole.ctx.capture_layers = null;
+    for (cap_out) |cap| {
+        try testing.expect(cap.ctx != null);
+        try testing.expectEqualSlices(c_int, &.{ 1, 6, 256 }, mlx.getShape(cap));
+    }
+
+    var l_chunk: Lane = undefined;
+    try l_chunk.init(&xfm);
+    defer l_chunk.deinit();
+    _ = try g.adopt(try xfm.forwardWith(&l_chunk.ctx, try fixture.tokens(&g, prompt_i32[0..3])));
+    const chunked = try g.adopt(try xfm.forwardWith(&l_chunk.ctx, try fixture.tokens(&g, prompt_i32[3..6])));
+
+    // Whole vs chunked last-row logits agree closely (f32/bf16 chunk boundary rounding).
+    const w_f32 = try g.astype(try g.sliceAxis(whole, 1, 5, 6), .float32);
+    const ch_f32 = try g.astype(try g.sliceAxis(chunked, 1, 2, 3), .float32);
+    try ops.evalMany(&.{ w_f32, ch_f32 });
+    const wp = mlx.mlx_array_data_float32(w_f32).?;
+    const cp = mlx.mlx_array_data_float32(ch_f32).?;
+    for (0..mlx.mlx_array_size(w_f32)) |i| {
+        try testing.expectApproxEqAbs(wp[i], cp[i], 3e-2);
+    }
+
+    // 2. Batched 2-slot decode matches solo decode per slot.
+    try testing.expect(xfm.supportsBatchedGdnDecode());
+    var b_lanes: [2]Lane = undefined;
+    var s_lanes: [2]Lane = undefined;
+    for (&b_lanes, &s_lanes) |*bl, *sl| {
+        try bl.init(&xfm);
+        try sl.init(&xfm);
+    }
+    defer for (&b_lanes, &s_lanes) |*bl, *sl| {
+        bl.deinit();
+        sl.deinit();
+    };
+    const prompts = [_][]const i32{ &.{ 5, 19, 42, 7 }, &.{ 88, 13, 21 } };
+    for (prompts, 0..) |pr, j| {
+        _ = try g.adopt(try xfm.forwardWith(&b_lanes[j].ctx, try fixture.tokens(&g, pr)));
+        _ = try g.adopt(try xfm.forwardWith(&s_lanes[j].ctx, try fixture.tokens(&g, pr)));
+    }
+    try testing.expect(xfm.batchedGdnReady(&.{ &b_lanes[0].ctx, &b_lanes[1].ctx }));
+    const next_toks = [_]u32{ 77, 3 };
+    const ctxs = [_]*ForwardCtx{ &b_lanes[0].ctx, &b_lanes[1].ctx };
+    const offs = [_]u32{ @intCast(b_lanes[0].off), @intCast(b_lanes[1].off) };
+    var hidden: ?[]Array = null;
+    const b_rows = try xfm.forwardMoeBatchedDecode(&next_toks, &ctxs, &offs, &hidden);
+    defer a.free(b_rows);
+    defer a.free(hidden.?);
+    for (hidden.?) |h_arr| _ = mlx.mlx_array_free(h_arr);
+    for (0..2) |j| {
+        const b_f32 = try g.astype(try g.adopt(b_rows[j]), .float32);
+        const s_out = try g.adopt(try xfm.forwardWith(&s_lanes[j].ctx, try fixture.tokens(&g, &.{@intCast(next_toks[j])})));
+        const s_f32 = try g.astype(s_out, .float32);
+        try ops.evalMany(&.{ b_f32, s_f32 });
+        const bp = mlx.mlx_array_data_float32(b_f32).?;
+        const sp = mlx.mlx_array_data_float32(s_f32).?;
+        for (0..mlx.mlx_array_size(b_f32)) |i| {
+            try testing.expectApproxEqAbs(sp[i], bp[i], 3e-2);
+        }
+    }
+
+    // 3. Prefix cache checkpoint + restore continues identically to cold decode.
+    var hc = HotPrefixCache.init(a, 4);
+    defer hc.deinit();
+    var cold_toks: [3]u32 = undefined;
+    try xfm.resetCache();
+    _ = try foldRun(&xfm, &prompt, 0, null, &cold_toks);
+    try xfm.resetCache();
+    _ = try foldRun(&xfm, &prompt, 0, &hc, &.{});
+    try xfm.resetCache();
+    const hit = try hc.lookupAndRestore(&xfm.cache, &xfm.moe_seq_offset, xfm.ssm_entries, xfm.s, &prompt, false, &.{}, null, null);
+    try testing.expect(hit.matched > 0);
+    var warm_toks: [3]u32 = undefined;
+    _ = try foldRun(&xfm, &prompt, hit.matched, null, &warm_toks);
+    try testing.expectEqualSlices(u32, &cold_toks, &warm_toks);
+}

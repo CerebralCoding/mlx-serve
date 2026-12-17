@@ -1954,7 +1954,15 @@ fn parseConfigWith(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
     }
 
     // An outside plugin that asks for the legacy parse still runs its own towers, as every plugin with media hooks does.
-    if (binding) |b| if (b.outside) plugin_config.applyMedia(&config, b.table, &b.parsed);
+    // A plugin that expands physical layers into more visits (e.g. LoopRes) owns the visit count and per-visit layout.
+    if (binding) |b| {
+        if (b.outside) plugin_config.applyMedia(&config, b.table, &b.parsed);
+        if (b.parsed.shell.num_hidden_layers > 0 and b.parsed.shell.num_hidden_layers != config.num_hidden_layers) {
+            config.num_hidden_layers = b.parsed.shell.num_hidden_layers;
+            config.layer_is_global = @splat(false);
+            plugin_config.applyLayout(&config, b.table, &b.parsed);
+        }
+    }
     config.plugin = binding;
     return stamped(config, &per_model);
 }
@@ -3104,6 +3112,9 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
         config.rope_local_base_freq = config.rope_theta;
         if (jsonField(cfg_obj, "query_pre_attn_scalar") == null) {
             config.query_pre_attn_scalar = config.head_dim;
+        }
+        if (config.full_attention_interval == 0) {
+            config.full_attention_interval = try qwen4_config.attentionInterval(cfg_obj, config.num_hidden_layers, 0);
         }
         try parseQwenVisionFields(&config, root, cfg_obj);
         if (std.mem.eql(u8, model_type, "minicpmv4_7")) {

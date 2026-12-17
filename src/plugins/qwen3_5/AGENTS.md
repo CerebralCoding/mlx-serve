@@ -54,6 +54,10 @@ run by the engine). `qwen3_next` reuses this plugin's load and forward (`plugins
   reaches a tiled dense trunk through `lane_qmm.setInt8Prefill` (4/6/8-bit; 5-bit declines by name, widths off a multiple of 64 take the fp prefill).
 - Prism packs (`plugins/prism_hadamard_qwen35`) are this plugin's dense trunk with `Config.hadamard_block`: the `.prism`
   body (`Prism` base), one `rht.Registry` per model, f16 activations, an f32 GDN state.
+- LoopRes packs (`sabicap/sabi-noema-1.5`, `loopres_adapter/adapter_config.json` + `adapter.safetensors`, `loopres.zig`):
+  dense trunk looping `[loop_start, loop_end)` for `num_loops` passes with per-visit KV/GDN slots (`shell.num_hidden_layers`
+  = visits, e.g. 96) and FP32 multi-head depth routing; `tests/convert_sabi_noema.py` converts HF bf16 packs (folding `+1`
+  norms, casting `A_log`/`linear_attn.norm.weight` to bf16, preserving `loopres_adapter/`).
 
 ## Rules (from root AGENTS.md)
 - Every qwen3.5/3.6/3.8 checkpoint is hd 256: read the CHECKPOINT before porting an hd-128 kernel.
