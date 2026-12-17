@@ -20,7 +20,7 @@ const ssmSnapshot = @import("../../engines/mlx/ssm/entry.zig").ssmSnapshot;
 const ssmSnapshotDeinit = @import("../../engines/mlx/ssm/entry.zig").ssmSnapshotDeinit;
 const ssmRestore = @import("../../engines/mlx/ssm/entry.zig").ssmRestore;
 const ssmFreeSpecCapture = @import("../../engines/mlx/ssm/entry.zig").ssmFreeSpecCapture;
-const ssmCommitTreePath = @import("../../engines/mlx/ssm/entry.zig").ssmCommitTreePath;
+const ssmCommitTreePathLen = @import("../../engines/mlx/ssm/entry.zig").ssmCommitTreePathLen;
 const nextSsmMemberGen = @import("../../engines/mlx/ssm/group.zig").nextSsmMemberGen;
 const Generator = @import("../../engines/mlx/generate/generator.zig").Generator;
 const SamplingParams = @import("../../engines/mlx/sampling/params.zig").SamplingParams;
@@ -29,9 +29,7 @@ const dflash_tree = @import("../../engines/mlx/spec/dflash_tree.zig");
 const solospec_mod = @import("../../engines/mlx/spec/solospec/solospec.zig");
 const solospec_config = @import("../../engines/mlx/spec/solospec/config.zig");
 const trunk_hooks = @import("../../engines/mlx/spec/trunk_hooks.zig");
-const materializedOwnedCopy = @import("../../mlx/array.zig").materializedOwnedCopy;
 const ssmFreeQsaState = @import("qsa/history.zig").ssmFreeQsaState;
-const QSA_RING_ROWS = @import("qsa/history.zig").QSA_RING_ROWS;
 const qsaHistoryRows = @import("qsa/checkpoint.zig").qsaHistoryRows;
 const fixture = @import("fixture.zig");
 
@@ -235,83 +233,8 @@ fn commitTreePathTest(
             conv_rows[j] = @intCast(j + n_commit);
         }
     }
-    const p_arr = mlx.mlx_array_new_data(&path_i32, &[_]c_int{@intCast(n_commit)}, 1, .int32);
-    defer _ = mlx.mlx_array_free(p_arr);
-
     for (slot.ssm) |*e| {
-        // QSA full-attention layer: gather accepted raw keys and append onto aux_state.
-        if ((e.conv_state.ctx == null or mlx.mlx_array_size(e.conv_state) == 0) and e.spec_conv_input.ctx != null) {
-            var k_sel = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(k_sel);
-            try mlx.check(mlx.mlx_take_axis(&k_sel, e.spec_conv_input, p_arr, 1, s));
-            var merged = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(merged);
-            if (e.aux_state.ctx != null) {
-                const parts = [_]Array{ e.aux_state, k_sel };
-                const vec = mlx.mlx_vector_array_new_data(&parts, 2);
-                defer _ = mlx.mlx_vector_array_free(vec);
-                try mlx.check(mlx.mlx_concatenate_axis(&merged, vec, 1, s));
-            } else {
-                try mlx.check(mlx.mlx_array_set(&merged, k_sel));
-            }
-            const new_hist: c_int = qsaHistoryRows(e) + @as(c_int, @intCast(n_commit));
-            const nb_cached: c_int = if (e.qsa_pooled.ctx != null) mlx.getShape(e.qsa_pooled)[1] else 0;
-            const unpooled: c_int = new_hist - nb_cached * @max(e.qsa_ratio, 1);
-            const keep: c_int = @max(QSA_RING_ROWS, unpooled);
-            const msh = mlx.getShape(merged);
-            var trimmed = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(trimmed);
-            if (msh[1] > keep) {
-                try mlx.check(mlx.mlx_slice(&trimmed, merged, &[_]c_int{ 0, msh[1] - keep, 0 }, 3, &[_]c_int{ msh[0], msh[1], msh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-            } else {
-                try mlx.check(mlx.mlx_array_set(&trimmed, merged));
-            }
-            const owned = try materializedOwnedCopy(s, trimmed);
-            if (e.aux_state.ctx != null) _ = mlx.mlx_array_free(e.aux_state);
-            if (e.qsa_key_buf.ctx != null) _ = mlx.mlx_array_free(e.qsa_key_buf);
-            e.aux_state = owned;
-            e.qsa_key_buf = .{ .ctx = null };
-            e.qsa_key_rows = mlx.getShape(owned)[1];
-            e.qsa_hist_rows = new_hist;
-            continue;
-        }
-        // PLE layer: gather `state_len` rows along path into `aux_state` and update `ple_prev`.
-        if (e.spec_ple_input.ctx != null and e.spec_ple_len > 0) {
-            const psh = mlx.getShape(e.spec_ple_input);
-            const state_len: usize = @intCast(psh[1] - @as(c_int, @intCast(verify_len)));
-            var ple_idx: [32]i32 = undefined;
-            for (0..state_len) |j| {
-                const back: usize = state_len - j;
-                if (n_commit >= back) {
-                    ple_idx[j] = @as(i32, @intCast(state_len)) + path_i32[n_commit - back];
-                } else {
-                    ple_idx[j] = @intCast(j + n_commit);
-                }
-            }
-            const ple_idx_arr = mlx.mlx_array_new_data(&ple_idx, &[_]c_int{@intCast(state_len)}, 1, .int32);
-            defer _ = mlx.mlx_array_free(ple_idx_arr);
-            var gathered = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(gathered);
-            try mlx.check(mlx.mlx_take_axis(&gathered, e.spec_ple_input, ple_idx_arr, 1, s));
-            const owned = try materializedOwnedCopy(s, gathered);
-            if (e.aux_state.ctx != null) _ = mlx.mlx_array_free(e.aux_state);
-            e.aux_state = owned;
-
-            const ctx_len: usize = @as(usize, e.spec_ple_len) - verify_len;
-            var new_prev: [8]u32 = e.ple_prev;
-            for (0..ctx_len) |j| {
-                const back: usize = ctx_len - j;
-                if (n_commit >= back) {
-                    new_prev[j] = e.spec_ple_tokens[ctx_len + path_rows[n_commit - back]];
-                } else {
-                    new_prev[j] = e.spec_ple_tokens[j + n_commit];
-                }
-            }
-            e.ple_prev = new_prev;
-            e.ple_prev_valid = true;
-        }
-        // GDN layer commit.
-        try ssmCommitTreePath(e, path_i32[0..n_commit], conv_rows, s);
+        try ssmCommitTreePathLen(e, path_i32[0..n_commit], conv_rows, @intCast(verify_len), s);
     }
     slot.off = anchor_pos + n_commit;
 }

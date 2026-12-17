@@ -1368,7 +1368,7 @@ test "deferred PLE at N rows: every row's capacity is checked against its OWN wi
     try testing.expect(claimPleSpecCapture(&b, 2, ctx_len, true));
     try testing.expectEqual(@as(u32, 16), a.spec_ple_len);
     try testing.expectEqual(@as(u32, 9), b.spec_ple_len);
-    try testing.expect(!claimPleSpecCapture(&a, 26, ctx_len, true));
+    try testing.expect(!claimPleSpecCapture(&a, a.spec_ple_tokens.len - ctx_len + 1, ctx_len, true));
     try testing.expectEqual(@as(u32, 0), a.spec_ple_len);
     try testing.expectEqual(@as(u32, 9), b.spec_ple_len);
     try testing.expect(!claimPleSpecCapture(&b, 2, ctx_len, false));
