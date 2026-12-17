@@ -1637,13 +1637,14 @@ fn buildRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array, ab
     if (ids.len > row.captured.len) return error.PluginForwardUnsupported;
     @memset(row.captured[0..ids.len], .{});
     row.n_captured = ids.len;
-    const mode: abi.Mode = if (capture or ctx.bidirectional) .verify else if (rows == 1) .decode else if (ctx.spec_verify) .verify else .prefill;
+    const onepass = ctx.onepass_verify_rows > 0;
+    const mode: abi.Mode = if (capture or ctx.bidirectional or onepass) .verify else if (rows == 1) .decode else if (ctx.spec_verify) .verify else .prefill;
     // The ANE prefill programs (`--ane-prefill`) serve prompt chunks only.
     row.offload = if (mode == .prefill and xfm.ane_prefill != null) xfm.aneOffload() else null;
     const want_hidden = !head or ctx.capture_hidden != null or ctx.capture_hidden_all != null;
     // A pipeline's cache-only chunk never reads its result, so it never waits for the ring's return (`forwardDistPipeline`).
     const pipelined = if (b.dist_peer) |p| p.mode == .pipeline else false;
-    const drop_logits = head and ctx.no_logits and (module or pipelined) and !capture and !ctx.spec_verify and !ctx.bidirectional and !want_hidden;
+    const drop_logits = head and ctx.no_logits and (module or pipelined) and !capture and !ctx.spec_verify and !ctx.bidirectional and !onepass and !want_hidden;
     row.*.rows = rows;
     row.base = base;
     row.head = head;
@@ -1653,7 +1654,7 @@ fn buildRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array, ab
     row.f = .{
         .mode = mode,
         .row_exact = xfm.config.dflash_bound,
-        .logits = if (!head or drop_logits) .none else if (last_row and !capture and !ctx.spec_verify and !ctx.bidirectional) .last_row else .all_rows,
+        .logits = if (!head or drop_logits) .none else if (last_row and !capture and !ctx.spec_verify and !ctx.bidirectional and !onepass) .last_row else .all_rows,
         .want_hidden = want_hidden,
         .rows = rows,
         .tokens = .{},
@@ -1667,7 +1668,7 @@ fn buildRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array, ab
         .media_offset = @intCast(ctx.vision_splice_offset),
         .mrope = .{ .ctx = row.angles.ctx },
         .cache_ops = &cache_ops.ops,
-        .eval_every = evalEvery(&xfm.config, b.positions, rows, base + rows, ctx.cache.config.scheme != .off),
+        .eval_every = if (onepass) 0 else evalEvery(&xfm.config, b.positions, rows, base + rows, ctx.cache.config.scheme != .off),
         .offload = if (row.offload) |*o| o else null,
         .tree = if (ctx.tree) |t| .{
             .table = .{ .ctx = t.parents.ctx },
@@ -1687,6 +1688,8 @@ fn buildRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array, ab
         .adopt_len = if (ctx.prefill) ctx.adopt_len else 0,
         .adapter_id = ctx.adapter_id,
         .bidirectional = ctx.bidirectional,
+        .adapter_row_start = ctx.adapter_row_start,
+        .onepass_verify_rows = ctx.onepass_verify_rows,
     };
 }
 
@@ -1696,8 +1699,10 @@ fn buildRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array, ab
 fn settleRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, row: *RowBuild, out: *abi.ForwardOut) !Array {
     if (row.adopted != 0) b.clearRetainedSlot(row.adopted);
     // A `.kv_step` slot advances it too, as the legacy layered forward did: MiMo's MTP rollback truncates from it.
-    ctx.moe_seq_offset.* += row.rows;
-    if (row.module) ctx.cache.step += row.rows;
+    // One-pass forwards only commit the verify slice to KV/GDN; D rows never advance committed sequence length.
+    const advanced = if (row.f.onepassVerifyRows() > 0) row.f.onepassVerifyRows() else row.rows;
+    ctx.moe_seq_offset.* += advanced;
+    if (row.module) ctx.cache.step += advanced;
     if (row.f.defer_host) ctx.plugin_owed = out.owed;
     const hidden: Array = .{ .ctx = out.hidden.ctx };
     defer if (hidden.ctx != null) {
@@ -1811,7 +1816,7 @@ pub fn forwardPrefillGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, token_i
         // What a group row cannot carry (the solo path serves these itself): refuse before any work.
         if (ctx.capture_layers != null or ctx.mrope_pos != null or ctx.prefill_mask_add != null) return error.PluginForwardUnsupported;
         if (ctx.step_embeds != null or ctx.vision_embeddings != null or ctx.tree != null) return error.PluginForwardUnsupported;
-        if (ctx.spec_verify or ctx.ple_defer or xfm.embedding_mode) return error.PluginForwardUnsupported;
+        if (ctx.spec_verify or ctx.ple_defer or xfm.embedding_mode or ctx.bidirectional or ctx.onepass_verify_rows > 0 or ctx.adapter_row_start > 0) return error.PluginForwardUnsupported;
         const row_ablation = try builds[k].ablated.init(&.{ctx});
         try buildRow(xfm, b, ctx, ids, row_ablation, false, &builds[k]);
         fs[k] = builds[k].f;

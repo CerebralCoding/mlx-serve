@@ -17,6 +17,24 @@ pub const DEFAULT_CARRY_K: u32 = 8;
 pub const DEFAULT_MASK_TOKEN: []const u8 = "<|fim_pad|>";
 pub const MAX_BLOCK_SIZE: u32 = 32;
 
+/// SoloSpec execution schedule: two-pass (separate draft + verify forwards) or
+/// one-pass (fused `[V verify | D draft]` forward with row-sliced LoRA).
+pub const Schedule = enum(u8) { two_pass, one_pass };
+
+pub fn parseSchedule(name: []const u8) ?Schedule {
+    if (std.mem.eql(u8, name, "one_pass") or std.mem.eql(u8, name, "one-pass") or std.mem.eql(u8, name, "onepass")) return .one_pass;
+    if (std.mem.eql(u8, name, "two_pass") or std.mem.eql(u8, name, "two-pass") or std.mem.eql(u8, name, "twopass")) return .two_pass;
+    return null;
+}
+
+fn scheduleFromObject(obj: std.json.ObjectMap) ?Schedule {
+    for ([_][]const u8{ "schedule", "solospec_schedule" }) |key| {
+        if (obj.get(key)) |v| if (v == .string) if (parseSchedule(v.string)) |sc| return sc;
+    }
+    if (obj.get("one_pass")) |v| if (v == .bool) return if (v.bool) .one_pass else .two_pass;
+    return null;
+}
+
 pub const LiteTreeConfig = struct {
     k: u32,
     d_embed: u32,
@@ -43,6 +61,7 @@ pub const SoloSpecConfig = struct {
     adapter_dir: []u8,
     block_size: u32 = DEFAULT_BLOCK_SIZE,
     carry_k: u32 = DEFAULT_CARRY_K,
+    schedule: Schedule = .two_pass,
     mask_token: []u8,
     litetree: ?LiteTreeConfig = null,
     litetree_weights_path: ?[]u8 = null,
@@ -121,6 +140,7 @@ pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, dir: []const u8) !S
 
     var block_size: u32 = DEFAULT_BLOCK_SIZE;
     var carry_k: u32 = DEFAULT_CARRY_K;
+    var schedule: ?Schedule = null;
     var mask_token: []const u8 = DEFAULT_MASK_TOKEN;
     var mask_owned: ?[]u8 = null;
     errdefer if (mask_owned) |m| allocator.free(m);
@@ -147,9 +167,23 @@ pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, dir: []const u8) !S
                         mask_token = mask_owned.?;
                     }
                 }
+                if (scheduleFromObject(doc.value.object)) |sc| schedule = sc;
             }
         } else |_| {}
     } else |_| {}
+
+    // Fall back to adapter_config.json schedule metadata when manifest.json does not name one.
+    if (schedule == null) {
+        if (readSmallFile(io, allocator, dir, "adapter_config.json")) |ac| {
+            defer allocator.free(ac);
+            if (std.json.parseFromSlice(std.json.Value, allocator, ac, .{})) |doc| {
+                defer doc.deinit();
+                if (doc.value == .object) {
+                    if (scheduleFromObject(doc.value.object)) |sc| schedule = sc;
+                }
+            } else |_| {}
+        } else |_| {}
+    }
 
     var lt_cfg: ?LiteTreeConfig = null;
     var lt_weights: ?[]u8 = null;
@@ -171,6 +205,7 @@ pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, dir: []const u8) !S
         .adapter_dir = adir,
         .block_size = block_size,
         .carry_k = carry_k,
+        .schedule = schedule orelse .two_pass,
         .mask_token = mtok,
         .litetree = lt_cfg,
         .litetree_weights_path = lt_weights,
@@ -217,4 +252,50 @@ test "solospec config: parseLiteTreeConfigJson validates dimensions and derived 
     try testing.expectError(error.InvalidSoloSpecConfig, parseLiteTreeConfigJson(a,
         \\{"K":0,"d_embed":5120,"d_h":5120,"depth":31,"hid":512,"m_h":32,"r":512}
     ));
+}
+
+test "solospec config: schedule detects manifest.json, adapter_config.json fallback, and defaults to two_pass" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [512]u8 = undefined;
+    const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "adapter_model.safetensors", .data = "stub" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "adapter_config.json",
+        .data = "{\"peft_type\":\"LORA\",\"r\":8,\"lora_alpha\":16,\"target_modules\":[\"o_proj\"]}",
+    });
+
+    // Default: two_pass.
+    {
+        var cfg = try parseConfig(io, a, dir);
+        defer cfg.deinit(a);
+        try testing.expectEqual(Schedule.two_pass, cfg.schedule);
+    }
+    // adapter_config.json fallback: solospec_schedule = one_pass.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "adapter_config.json",
+        .data = "{\"peft_type\":\"LORA\",\"r\":8,\"lora_alpha\":16,\"target_modules\":[\"o_proj\"],\"solospec_schedule\":\"one_pass\"}",
+    });
+    {
+        var cfg = try parseConfig(io, a, dir);
+        defer cfg.deinit(a);
+        try testing.expectEqual(Schedule.one_pass, cfg.schedule);
+    }
+    // manifest.json overrides adapter_config.json.
+    try tmp.dir.writeFile(io, .{ .sub_path = "manifest.json", .data = "{\"schedule\":\"two_pass\"}" });
+    {
+        var cfg = try parseConfig(io, a, dir);
+        defer cfg.deinit(a);
+        try testing.expectEqual(Schedule.two_pass, cfg.schedule);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "manifest.json", .data = "{\"one_pass\":true,\"block_size\":8}" });
+    {
+        var cfg = try parseConfig(io, a, dir);
+        defer cfg.deinit(a);
+        try testing.expectEqual(Schedule.one_pass, cfg.schedule);
+        try testing.expectEqual(@as(u32, 8), cfg.block_size);
+    }
 }

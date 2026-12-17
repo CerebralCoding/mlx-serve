@@ -62,6 +62,8 @@ pub const Ref = struct {
     /// A LoKr's W1ᵀ [q, p]: then `at`/`bt` are W2 [m, n] as W2ᵀ = at·bt, or `at` alone when `bt` is null. Only `delta`
     /// applies it: a caller that builds its own `Ref`s or reaches `addTo`/`stackRanks` refuses a LoKr at load.
     kron: mlx.mlx_array = .{ .ctx = null },
+    /// First sequence row (axis -2) this adapter applies to; rows `< row_start` stay bit-identical to bare `y`.
+    row_start: u32 = 0,
 };
 
 /// `w1*` and `w2` are a LoKr's factors; its `lokr_w2_b`/`lokr_w2_a` are W2's down/up, so they parse as `a`/`b`.
@@ -614,22 +616,140 @@ pub fn anyActive(refs: []const Ref) bool {
 /// rank-r activation is tiny, so the adapters are one skinny GEMM and an `addmm` whose epilogue adds
 /// onto y: no delta tensor. A stack runs as ONE adapter over the concatenated ranks, so the deltas
 /// sum in the GEMM's accumulator and y rounds once. An adapter at scale 0 is skipped: MLX's
-/// `addmm` does not return `beta*c` at `alpha == 0`. Caller must ensure `refs.len >= 1`.
+/// `addmm` does not return `beta*c` at `alpha == 0`. Refs with `row_start > 0` apply only to rows
+/// `>= row_start` (leaving prefix rows bit-identical to bare `y`). Caller must ensure `refs.len >= 1`.
 pub fn addTo(y: mlx.mlx_array, x: mlx.mlx_array, refs: []const Ref, s: mlx.mlx_stream) !mlx.mlx_array {
+    var all_refs: [MAX_LORAS]Ref = undefined;
+    var n_all: usize = 0;
+    var sliced_refs: [MAX_LORAS]Ref = undefined;
+    var n_sliced: usize = 0;
+    for (refs) |r| {
+        if (r.scale == 0) continue;
+        if (r.row_start == 0) {
+            all_refs[n_all] = r;
+            n_all += 1;
+        } else {
+            sliced_refs[n_sliced] = r;
+            n_sliced += 1;
+        }
+    }
+    if (n_all == 0 and n_sliced == 0) {
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_set(&out, y));
+        return out;
+    }
+    if (n_sliced == 0) return addToAll(y, x, all_refs[0..n_all], s);
+
+    var cur = if (n_all > 0) try addToAll(y, x, all_refs[0..n_all], s) else blk: {
+        var c = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(c);
+        try mlx.check(mlx.mlx_array_set(&c, y));
+        break :blk c;
+    };
+    errdefer _ = mlx.mlx_array_free(cur);
+
+    // Group active sliced refs by identical `row_start` so a stacked adapter still runs in one GEMM.
+    var done: [MAX_LORAS]bool = @splat(false);
+    for (0..n_sliced) |i| {
+        if (done[i]) continue;
+        const rs = sliced_refs[i].row_start;
+        var grp: [MAX_LORAS]Ref = undefined;
+        var gn: usize = 0;
+        for (i..n_sliced) |j| {
+            if (!done[j] and sliced_refs[j].row_start == rs) {
+                done[j] = true;
+                grp[gn] = sliced_refs[j];
+                gn += 1;
+            }
+        }
+        const next = try addToRows(cur, x, grp[0..gn], rs, s);
+        _ = mlx.mlx_array_free(cur);
+        cur = next;
+    }
+    return cur;
+}
+
+/// Apply `refs` ONLY to sequence rows `>= row_start` (axis `nd - 2`), leaving rows `[0..row_start)`
+/// bit-identical to bare `y`. When `row_start == 0`, applies to all rows; when `row_start >= rows`,
+/// returns a handle aliasing `y`.
+pub fn addToRows(y: mlx.mlx_array, x: mlx.mlx_array, refs: []const Ref, row_start: u32, s: mlx.mlx_stream) !mlx.mlx_array {
     var live: [MAX_LORAS]Ref = undefined;
     var n: usize = 0;
     for (refs) |r| if (r.scale != 0) {
         live[n] = r;
         n += 1;
     };
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
     if (n == 0) {
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
         try mlx.check(mlx.mlx_array_set(&out, y));
         return out;
     }
-    const one = if (n == 1) live[0] else try stackRanks(live[0..n], s);
-    defer if (n > 1) {
+    if (row_start == 0) return addToAll(y, x, live[0..n], s);
+
+    const y_sh = mlx.getShape(y);
+    const x_sh = mlx.getShape(x);
+    if (y_sh.len < 2 or y_sh.len > 8 or x_sh.len != y_sh.len) return error.BadLoraShape;
+    const nd = y_sh.len;
+    const seq_axis = nd - 2;
+    const total_rows = y_sh[seq_axis];
+    if (x_sh[seq_axis] != total_rows) return error.BadLoraShape;
+
+    const rs_i64: i64 = @intCast(row_start);
+    if (rs_i64 >= @as(i64, total_rows)) {
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_set(&out, y));
+        return out;
+    }
+    const rs: c_int = @intCast(rs_i64);
+    const ones: [8]c_int = @splat(1);
+
+    var y_pre_lo: [8]c_int = @splat(0);
+    var y_pre_hi: [8]c_int = undefined;
+    @memcpy(y_pre_hi[0..nd], y_sh);
+    y_pre_hi[seq_axis] = rs;
+
+    var y_tail_lo: [8]c_int = @splat(0);
+    var y_tail_hi: [8]c_int = undefined;
+    @memcpy(y_tail_hi[0..nd], y_sh);
+    y_tail_lo[seq_axis] = rs;
+
+    var x_tail_lo: [8]c_int = @splat(0);
+    var x_tail_hi: [8]c_int = undefined;
+    @memcpy(x_tail_hi[0..nd], x_sh);
+    x_tail_lo[seq_axis] = rs;
+
+    var y_pre = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(y_pre);
+    try mlx.check(mlx.mlx_slice(&y_pre, y, &y_pre_lo, nd, &y_pre_hi, nd, &ones, nd, s));
+
+    var y_tail = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(y_tail);
+    try mlx.check(mlx.mlx_slice(&y_tail, y, &y_tail_lo, nd, &y_tail_hi, nd, &ones, nd, s));
+
+    var x_tail = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x_tail);
+    try mlx.check(mlx.mlx_slice(&x_tail, x, &x_tail_lo, nd, &x_tail_hi, nd, &ones, nd, s));
+
+    const y_tail_ad = try addToAll(y_tail, x_tail, live[0..n], s);
+    defer _ = mlx.mlx_array_free(y_tail_ad);
+
+    const parts = [_]mlx.mlx_array{ y_pre, y_tail_ad };
+    const vec = mlx.mlx_vector_array_new_data(&parts, parts.len);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_concatenate_axis(&out, vec, @intCast(seq_axis), s));
+    return out;
+}
+
+fn addToAll(y: mlx.mlx_array, x: mlx.mlx_array, live: []const Ref, s: mlx.mlx_stream) !mlx.mlx_array {
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    const one = if (live.len == 1) live[0] else try stackRanks(live, s);
+    defer if (live.len > 1) {
         _ = mlx.mlx_array_free(one.at);
         _ = mlx.mlx_array_free(one.bt);
     };
@@ -3957,4 +4077,112 @@ test "addTo over a row split's share: every row comes out as the whole sequence'
             try testing.expectEqual(@as(f32, 0), try parity.maxAbsDiffF32(got, part[2], s));
         }
     }
+}
+
+test "lora row-sliced addToRows leaves verify rows bit-identical and applies exact delta to draft rows" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    try clearMlxError();
+    const s = mlx.gpuStream();
+    const in: c_int = 32;
+    const out: c_int = 24;
+    const rank: c_int = 4;
+    const total: c_int = 7;
+    const v_rows: u32 = 3;
+
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 99));
+    var x = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x);
+    try mlx.check(mlx.mlx_random_normal(&x, &[_]c_int{ 1, total, in }, 3, .bfloat16, 0, 1.0, key, s));
+    var y = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_random_normal(&y, &[_]c_int{ 1, total, out }, 3, .bfloat16, 0, 1.0, key, s));
+    var at = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(at);
+    var bt = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bt);
+    try mlx.check(mlx.mlx_random_normal(&at, &[_]c_int{ in, rank }, 2, .bfloat16, 0, 0.2, key, s));
+    try mlx.check(mlx.mlx_random_normal(&bt, &[_]c_int{ rank, out }, 2, .bfloat16, 0, 0.2, key, s));
+
+    const ref_all: Ref = .{ .at = at, .bt = bt, .scale = 2.5, .row_start = 0 };
+    const ref_sliced: Ref = .{ .at = at, .bt = bt, .scale = 2.5, .row_start = v_rows };
+
+    const got = try addTo(y, x, &.{ref_sliced}, s);
+    defer _ = mlx.mlx_array_free(got);
+    const got_direct = try addToRows(y, x, &.{ref_all}, v_rows, s);
+    defer _ = mlx.mlx_array_free(got_direct);
+
+    // 1. Prefix rows [0..v_rows) are bit-identical to bare y.
+    var y_pre = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(y_pre);
+    var got_pre = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(got_pre);
+    try mlx.check(mlx.mlx_slice(&y_pre, y, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, @intCast(v_rows), out }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    try mlx.check(mlx.mlx_slice(&got_pre, got, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, @intCast(v_rows), out }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    var eq_pre = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(eq_pre);
+    try mlx.check(mlx.mlx_array_equal(&eq_pre, y_pre, got_pre, false, s));
+    var same_pre = false;
+    try mlx.check(mlx.mlx_array_item_bool(&same_pre, eq_pre));
+    try testing.expect(same_pre);
+
+    // 2. Tail rows [v_rows..total) match addTo on the tail slice bit-for-bit, and differ from bare y.
+    var y_tail = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(y_tail);
+    var x_tail = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x_tail);
+    var got_tail = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(got_tail);
+    try mlx.check(mlx.mlx_slice(&y_tail, y, &[_]c_int{ 0, @intCast(v_rows), 0 }, 3, &[_]c_int{ 1, total, out }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    try mlx.check(mlx.mlx_slice(&x_tail, x, &[_]c_int{ 0, @intCast(v_rows), 0 }, 3, &[_]c_int{ 1, total, in }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    try mlx.check(mlx.mlx_slice(&got_tail, got, &[_]c_int{ 0, @intCast(v_rows), 0 }, 3, &[_]c_int{ 1, total, out }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    const want_tail = try addTo(y_tail, x_tail, &.{ref_all}, s);
+    defer _ = mlx.mlx_array_free(want_tail);
+
+    var eq_tail = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(eq_tail);
+    try mlx.check(mlx.mlx_array_equal(&eq_tail, got_tail, want_tail, false, s));
+    var same_tail = false;
+    try mlx.check(mlx.mlx_array_item_bool(&same_tail, eq_tail));
+    try testing.expect(same_tail);
+
+    var eq_bare_tail = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(eq_bare_tail);
+    try mlx.check(mlx.mlx_array_equal(&eq_bare_tail, got_tail, y_tail, false, s));
+    var same_bare_tail = false;
+    try mlx.check(mlx.mlx_array_item_bool(&same_bare_tail, eq_bare_tail));
+    try testing.expect(!same_bare_tail);
+
+    // 3. addTo with Ref.row_start == addToRows directly.
+    var eq_both = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(eq_both);
+    try mlx.check(mlx.mlx_array_equal(&eq_both, got, got_direct, false, s));
+    var same_both = false;
+    try mlx.check(mlx.mlx_array_item_bool(&same_both, eq_both));
+    try testing.expect(same_both);
+
+    // 4. row_start >= total leaves entire y bit-identical.
+    const untouched = try addToRows(y, x, &.{ref_all}, @intCast(total), s);
+    defer _ = mlx.mlx_array_free(untouched);
+    var eq_unt = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(eq_unt);
+    try mlx.check(mlx.mlx_array_equal(&eq_unt, untouched, y, false, s));
+    var same_unt = false;
+    try mlx.check(mlx.mlx_array_item_bool(&same_unt, eq_unt));
+    try testing.expect(same_unt);
+
+    // 5. Mixed refs: row_start=0 base adapter + row_start=v_rows draft adapter.
+    const mixed = try addTo(y, x, &.{ ref_all, ref_sliced }, s);
+    defer _ = mlx.mlx_array_free(mixed);
+    const base_adapted = try addTo(y, x, &.{ref_all}, s);
+    defer _ = mlx.mlx_array_free(base_adapted);
+    const want_mixed = try addToRows(base_adapted, x, &.{ref_all}, v_rows, s);
+    defer _ = mlx.mlx_array_free(want_mixed);
+    var eq_mix = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(eq_mix);
+    try mlx.check(mlx.mlx_array_equal(&eq_mix, mixed, want_mixed, false, s));
+    var same_mix = false;
+    try mlx.check(mlx.mlx_array_item_bool(&same_mix, eq_mix));
+    try testing.expect(same_mix);
 }

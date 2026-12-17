@@ -228,9 +228,10 @@ pub const Generator = struct {
     // the trunk's capture_layers hiddens, freed in `deinit`.
     dflash: ?*DflashModel = null,
     dflash_ctx: ?dflash_mod.DflashCtx = null,
-    /// SoloSpec self-speculative drafter (non-owning) and per-request Prediction Carry state.
+    /// SoloSpec self-speculative drafter (non-owning), Prediction Carry, and One-Pass state.
     solospec: ?*SoloSpecModel = null,
     solospec_ctx: solospec_mod.SoloSpecCtx = .{},
+    solospec_onepass: solospec_mod.OnePassCtx = .{},
     solospec_attempted: u64 = 0,
     solospec_accepted_tokens: u64 = 0,
     /// Effective block size (assistant config, clamped by --draft-block-size).

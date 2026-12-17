@@ -142,7 +142,6 @@ fn mix(w: *const GatedAttention.Weights, c: *Ctx, x: Array) !Array {
     const h = geo.heads;
     const kvh = geo.kv_heads;
     const hd = geo.head_dim;
-    const rd = geo.rope_dims;
     const decode_shape = b == 1 and s == 1;
 
     const joined = w.qkv.built() and row_exact.groupServes(c.row_exact, b * s);
@@ -168,14 +167,55 @@ fn mix(w: *const GatedAttention.Weights, c: *Ctx, x: Array) !Array {
     const v_r = try g.reshape(v_proj, &.{ b, s, kvh, hd });
     const v_t = try g.transpose(v_r, &perm);
 
+    const off: c_int = @intCast(c.offset());
+    if (c.onepass_verify_rows > 0) {
+        const v_rows: c_int = @intCast(c.onepass_verify_rows);
+        const d_rows: c_int = s - v_rows;
+        const q_v = try g.sliceAxis(queries, 1, 0, v_rows);
+        const k_v = try g.sliceAxis(k_r, 1, 0, v_rows);
+        const v_v = try g.sliceAxis(v_t, 2, 0, v_rows);
+        const q_d = try g.sliceAxis(queries, 1, v_rows, s);
+        const k_d = try g.sliceAxis(k_r, 1, v_rows, s);
+        const v_d = try g.sliceAxis(v_t, 2, v_rows, s);
+
+        const qk_v = try qkNormRope(w, c, q_v, k_v, 1, v_rows, off, c.tree, false, w.angles);
+        // Draft rows sit at anchor_pos + 2..anchor_pos + 1 + D; skip AngleCache so V's slot is not evicted.
+        const qk_d = try qkNormRope(w, c, q_d, k_d, 1, d_rows, off + 2, null, false, null);
+        const out = try soloReadOnePass(c, qk_v[0], qk_v[1], v_v, v_rows, qk_d[0], qk_d[1], v_d, d_rows, geo.scale);
+        return tail(w, c.row_exact, g, out, gate, b, s, false);
+    }
+
+    const qk = try qkNormRope(w, c, queries, k_r, b, s, off, c.tree, is_batched, w.angles);
+    const out = if (is_batched) try batchedRead(c, qk[0], qk[1], v_t, s, geo.scale) else try soloRead(c, qk[0], qk[1], v_t, s, geo.scale);
+    return tail(w, c.row_exact, g, out, gate, b, s, decode_shape);
+}
+
+fn qkNormRope(
+    w: *const GatedAttention.Weights,
+    c: *Ctx,
+    queries: Array,
+    k_r: Array,
+    b: c_int,
+    s: c_int,
+    off: c_int,
+    tree: ?block.Tree,
+    is_batched: bool,
+    angle_cache: ?*qk_rope.AngleCache,
+) ![2]Array {
+    const g = c.g;
+    const geo = &w.geo;
+    const h = geo.heads;
+    const kvh = geo.kv_heads;
+    const hd = geo.head_dim;
+    const rd = geo.rope_dims;
     const family: usize = if (geo.yarn()) 1 else 0;
     const mscale: f32 = if (geo.yarn()) geo.yarn_factor else 1.0;
-    const off: c_int = @intCast(c.offset());
+
     var q_rope: ?Array = null;
     var k_rope: Array = undefined;
     const fusable = b == 1 and c.mrope == null and geo.ntk == null and w.q_norm.ctx != null and w.k_norm.ctx != null and qk_norm_rope.qkNormRopeFusedEnabled();
     if (fusable and s == 1 and hd == 128) blk: {
-        const ang = qk_rope.angles(c, w.angles, family, rd, geo.base(), geo.yarn_freqs, off, 1, 1.0, geo.rope_scale) catch break :blk;
+        const ang = qk_rope.angles(c, angle_cache, family, rd, geo.base(), geo.yarn_freqs, off, 1, 1.0, geo.rope_scale) catch break :blk;
         const ms: ?Array = if (geo.yarn_mscale.ctx != null) geo.yarn_mscale else null;
         const pair = (qk_norm_rope.fusedQkNormRope(g.s, queries, k_r, w.q_norm, w.k_norm, ang, ms, c.shared.eps_arr, h, kvh, rd) catch null) orelse break :blk;
         q_rope = g.adopt(pair[0]) catch |e| {
@@ -186,9 +226,9 @@ fn mix(w: *const GatedAttention.Weights, c: *Ctx, x: Array) !Array {
     }
     // The hd-128 wide sibling serves verify widths; YaRN's factor rides the SCALED mscale table as at s==1.
     if (q_rope == null and fusable and hd == 128 and s <= 32) blk: {
-        const tree_rows: ?c_int = if (c.tree) |t| t.attn.max_depth + 1 else null;
-        var ang = qk_rope.angles(c, w.angles, family, rd, geo.base(), geo.yarn_freqs, off, tree_rows orelse s, 1.0, geo.rope_scale) catch break :blk;
-        if (c.tree) |t| ang = try g.reshape(try g.take(try g.reshape(ang, &.{ tree_rows.?, rd }), t.attn.depth, 0), &.{s * rd});
+        const tree_rows: ?c_int = if (tree) |t| t.attn.max_depth + 1 else null;
+        var ang = qk_rope.angles(c, angle_cache, family, rd, geo.base(), geo.yarn_freqs, off, tree_rows orelse s, 1.0, geo.rope_scale) catch break :blk;
+        if (tree) |t| ang = try g.reshape(try g.take(try g.reshape(ang, &.{ tree_rows.?, rd }), t.attn.depth, 0), &.{s * rd});
         const ms: ?Array = if (geo.yarn_mscale.ctx != null) geo.yarn_mscale else null;
         const pair = (qk_norm_rope.fusedQkNormRope128Wide(g.s, queries, k_r, w.q_norm, w.k_norm, ang, ms, c.shared.eps_arr, h, kvh, s, rd) catch null) orelse break :blk;
         q_rope = g.adopt(pair[0]) catch |e| {
@@ -200,15 +240,15 @@ fn mix(w: *const GatedAttention.Weights, c: *Ctx, x: Array) !Array {
     // The hd-256 kernel serves decode and verify widths; YaRN's factor rides the angle rows. A tree row sits at the
     // slot's position + its depth.
     if (q_rope == null and fusable and hd == 256 and s <= 32) blk: {
-        const tree_rows: ?c_int = if (c.tree) |t| t.attn.max_depth + 1 else null;
-        var ang = qk_rope.angles(c, w.angles, family, rd, geo.base(), geo.yarn_freqs, off, tree_rows orelse s, mscale, geo.rope_scale) catch break :blk;
-        if (c.tree) |t| ang = try g.reshape(try g.take(try g.reshape(ang, &.{ tree_rows.?, rd }), t.attn.depth, 0), &.{s * rd});
+        const tree_rows: ?c_int = if (tree) |t| t.attn.max_depth + 1 else null;
+        var ang = qk_rope.angles(c, angle_cache, family, rd, geo.base(), geo.yarn_freqs, off, tree_rows orelse s, mscale, geo.rope_scale) catch break :blk;
+        if (tree) |t| ang = try g.reshape(try g.take(try g.reshape(ang, &.{ tree_rows.?, rd }), t.attn.depth, 0), &.{s * rd});
         const none = Array{ .ctx = null };
         const r = (try qk_rope.fused256(g, queries, k_r, none, w.q_norm, w.k_norm, none, ang, c.shared.eps_arr, h, kvh, s, rd)) orelse break :blk;
         q_rope = r[0];
         k_rope = r[1];
     }
-    if (q_rope == null and c.tree != null) return error.SpecTreeUnsupported;
+    if (q_rope == null and tree != null) return error.SpecTreeUnsupported;
     if (q_rope == null) {
         const q_t = try g.transpose(try g.rmsNorm(queries, w.q_norm, c.shared.eps), &perm);
         const k_t = try g.transpose(try g.rmsNorm(k_r, w.k_norm, c.shared.eps), &perm);
@@ -231,10 +271,7 @@ fn mix(w: *const GatedAttention.Weights, c: *Ctx, x: Array) !Array {
             k_rope = try ropeAt(g, k_t, geo, off);
         }
     }
-    const q = q_rope.?;
-
-    const out = if (is_batched) try batchedRead(c, q, k_rope, v_t, s, geo.scale) else try soloRead(c, q, k_rope, v_t, s, geo.scale);
-    return tail(w, c.row_exact, g, out, gate, b, s, decode_shape);
+    return .{ q_rope.?, k_rope };
 }
 
 /// `x` `[B, H, S, D]` roped from `off` (dynamic NTK's base for the positions it reaches), YaRN's factor after.
@@ -243,18 +280,15 @@ pub fn ropeAt(g: *Graph, x: Array, geo: *const Geo, off: c_int) !Array {
     return if (geo.yarn_mscale.ctx != null) g.mul(r, geo.yarn_mscale) else r;
 }
 
-fn soloRead(c: *Ctx, q: Array, k: Array, v: Array, s: c_int, scale: f32) !Array {
+fn soloAttend(c: *Ctx, view: abi.KvView, dv: DenseKVView, q: Array, s: c_int, scale: f32, tree: ?block.Tree, bidirectional: bool) !Array {
     const g = c.g;
-    var view = try kv.append(c, k, v, 0);
-    defer kv.release(c, &view);
-    const dv = kv.dense(view);
-    const causal = c.wide() and !c.bidirectional;
+    const causal = s > 1 and !bidirectional;
     const mode: []const u8 = if (causal) "causal" else "";
     const none = Array{ .ctx = null };
     var out: ?Array = null;
     // A tree's rows read their own ancestors' keys only (the packed kernels read a chain).
-    if (c.tree) |t| return try row_exact.attendFixed(c.row_exact, g, q, dv.k, dv.v, scale, s, t.attn) orelse error.SpecTreeUnsupported;
-    if (!c.bidirectional) {
+    if (tree) |t| return try row_exact.attendFixed(c.row_exact, g, q, dv.k, dv.v, scale, s, t.attn) orelse error.SpecTreeUnsupported;
+    if (!bidirectional) {
         if (view.packed_reads and kvq.kvAttnFusedEligible(&dv, s)) {
             out = try own(g, try kvq.qkvAttnDecodeKernel(g.s, q, &dv, scale, mode, none));
             if (out != null) kvq.logKvAttnFusedEngaged(&dv, q, s);
@@ -270,7 +304,28 @@ fn soloRead(c: *Ctx, q: Array, k: Array, v: Array, s: c_int, scale: f32) !Array 
         if (try own(g, try sdpa.splitCausalSdpa(g.s, q, dv.k, dv.v, scale))) |o| return o;
         return g.call(mlx.mlx_fast_scaled_dot_product_attention, .{ q, dv.k, dv.v, scale, "causal", none, none, sdpa.sdpaForceFused(q, dv.k) });
     }
-    return g.call(mlx.mlx_fast_scaled_dot_product_attention, .{ q, dv.k, dv.v, scale, "", none, none, c.wide() and sdpa.sdpaForceFused(q, dv.k) });
+    return g.call(mlx.mlx_fast_scaled_dot_product_attention, .{ q, dv.k, dv.v, scale, "", none, none, s > 1 and sdpa.sdpaForceFused(q, dv.k) });
+}
+
+fn soloRead(c: *Ctx, q: Array, k: Array, v: Array, s: c_int, scale: f32) !Array {
+    var view = try kv.append(c, k, v, 0);
+    defer kv.release(c, &view);
+    return soloAttend(c, view, kv.dense(view), q, s, scale, c.tree, c.bidirectional);
+}
+
+/// One-pass SoloSpec attention: appends ONLY V's K/V to the cache, attends V causally/tree over prefix+V,
+/// and attends D bidirectionally over prefix+V+D without writing D to the KV cache.
+fn soloReadOnePass(c: *Ctx, q_v: Array, k_v: Array, v_v: Array, v_rows: c_int, q_d: Array, k_d: Array, v_d: Array, d_rows: c_int, scale: f32) !Array {
+    const g = c.g;
+    var view = try kv.append(c, k_v, v_v, 0);
+    defer kv.release(c, &view);
+    const dv = kv.dense(view);
+    const out_v = try soloAttend(c, view, dv, q_v, v_rows, scale, c.tree, false);
+    const k_all = try g.concat(&.{ dv.k, k_d }, 2);
+    const v_all = try g.concat(&.{ dv.v, v_d }, 2);
+    const none = Array{ .ctx = null };
+    const out_d = try g.call(mlx.mlx_fast_scaled_dot_product_attention, .{ q_d, k_all, v_all, scale, "", none, none, d_rows > 1 and sdpa.sdpaForceFused(q_d, k_all) });
+    return g.concat(&.{ out_v, out_d }, 2);
 }
 
 fn batchedRead(c: *Ctx, q: Array, k: Array, v: Array, s: c_int, scale: f32) !Array {

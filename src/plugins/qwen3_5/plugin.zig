@@ -826,8 +826,11 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     const active_rt = adapter_id != 0 and m.runtime_adapter.id == adapter_id;
     if (adapter_id != 0 and !active_rt) return Verdict.refuse(.unsupported, "qwen3_5: unknown adapter_id");
     if (active_rt) {
+        const row_start = f.adapterRowStart();
         for (m.runtime_adapter.slots) |sl| {
-            sl.lin.lora_refs[sl.lin.lora_count] = sl.ref;
+            var ref = sl.ref;
+            ref.row_start = row_start;
+            sl.lin.lora_refs[sl.lin.lora_count] = ref;
             sl.lin.lora_count += 1;
         }
     }

@@ -862,9 +862,24 @@ pub const Forward = extern struct {
     /// bidirectional prompt); recurrent layers stay causal. Read it only when `size` reaches it. Aligned past the
     /// older struct's end: in `mask_add_global_only`'s padding an older host's `size` would already reach it.
     bidirectional: bool align(8) = false,
+    /// First sequence row that receives `adapter_id`'s runtime LoRA delta (rows `< adapter_row_start` stay bare);
+    /// 0 = all rows. Aligned past `bidirectional`'s trailing padding so an older host's `size` never reaches it.
+    adapter_row_start: u32 align(8) = 0,
+    /// One-pass SoloSpec split: rows `[0..onepass_verify_rows)` verify causally/tree with LoRA off and write KV/SSM
+    /// state; rows `[onepass_verify_rows..rows)` draft bidirectionally over prefix + V + D with LoRA on without
+    /// mutating committed KV/SSM state. 0 = disabled.
+    onepass_verify_rows: u32 = 0,
 
     pub fn maskAddGlobalOnly(f: *const Forward) bool {
         return f.size >= @offsetOf(Forward, "mask_add_global_only") + @sizeOf(bool) and f.mask_add_global_only;
+    }
+
+    pub fn adapterRowStart(f: *const Forward) u32 {
+        return if (f.size >= @offsetOf(Forward, "adapter_row_start") + @sizeOf(u32)) f.adapter_row_start else 0;
+    }
+
+    pub fn onepassVerifyRows(f: *const Forward) u32 {
+        return if (f.size >= @offsetOf(Forward, "onepass_verify_rows") + @sizeOf(u32)) f.onepass_verify_rows else 0;
     }
 };
 
@@ -1685,4 +1700,18 @@ test "abi plugin: KvView.packedVerify honours packed_reads, packed_verify, and t
     try testing.expect(!v.packedVerify());
     v.packed_reads = true;
     try testing.expect(v.packedVerify());
+}
+
+test "abi plugin: Forward.adapterRowStart and onepassVerifyRows honour size gate past bidirectional padding" {
+    var f: Forward = .{ .mode = .verify, .rows = 8, .tokens = .{}, .adapter_row_start = 4, .onepass_verify_rows = 4 };
+    try testing.expectEqual(@as(u32, 4), f.adapterRowStart());
+    try testing.expectEqual(@as(u32, 4), f.onepassVerifyRows());
+    // Aligned past bidirectional's 8-byte slot so an older host ending at bidirectional + 8 reads 0.
+    try testing.expect(@offsetOf(Forward, "adapter_row_start") >= @offsetOf(Forward, "bidirectional") + 8);
+    f.size = @offsetOf(Forward, "bidirectional") + 8;
+    try testing.expectEqual(@as(u32, 0), f.adapterRowStart());
+    try testing.expectEqual(@as(u32, 0), f.onepassVerifyRows());
+    f.size = @offsetOf(Forward, "onepass_verify_rows");
+    try testing.expectEqual(@as(u32, 4), f.adapterRowStart());
+    try testing.expectEqual(@as(u32, 0), f.onepassVerifyRows());
 }

@@ -208,6 +208,8 @@ fn mix(w: *const Gdn.Weights, c: *Ctx, x: Array) !Array {
     var conv = try state.get(c, .conv);
     var ssm: ?Array = if (conv != null) try state.get(c, .ssm) else null;
 
+    if (c.onepass_verify_rows > 0) return mixOnePass(w, c, p, conv, ssm);
+
     // A Hadamard pack, one decode token: prework, recurrence, norm-gate and the out projection's input rotation in two
     // dispatches, the rotation seeded so the projection reads it as rotated.
     if (w.out.rht) |reg| if (batch == 1 and seq == 1 and !capture and conv != null and ssm != null and geo.kernel == 4 and w.out.signs.ctx != null) fast: {
@@ -388,16 +390,23 @@ fn mix(w: *const Gdn.Weights, c: *Ctx, x: Array) !Array {
 /// A draft tree's verify rows, each row's recurrence along its own ancestors. The conv and scan states stay the round's
 /// input: the commit replays the kept path from the input state, the conv input and every row's prework left here.
 fn treeVerify(w: *const Gdn.Weights, c: *Ctx, p: Proj, ins: gdn_decode.Inputs, ssm: Array, table: Array) !Array {
+    const tv = try treeVerifyCore(w, c, p, ins, ssm, table, c.rows);
+    return row_exact.linear(c.row_exact, c.g, &w.out, tv.flat);
+}
+
+const TreeCoreOut = struct { flat: Array, conv_input: Array, prework: gdn_decode.Prework };
+
+fn treeVerifyCore(w: *const Gdn.Weights, c: *Ctx, p: Proj, ins: gdn_decode.Inputs, ssm: Array, table: Array, rows: c_int) !TreeCoreOut {
     const g = c.g;
     const geo = &w.geo;
     const wd = w.in.widths;
     const joined: ?gdn_decode.Joined = if (p.all) |all| .{ .all = all, .a_off = wd[0] + wd[1], .b_off = wd[0] + wd[1] + wd[2] } else null;
-    const r = (try gdn_decode.recurTree(geo.dec(), c.rows, ins, joined, table, g.s)) orelse return error.SpecTreeUnsupported;
+    const r = (try gdn_decode.recurTree(geo.dec(), rows, ins, joined, table, g.s)) orelse return error.SpecTreeUnsupported;
     inline for (.{ r.y, r.conv_input, r.prework.k, r.prework.v, r.prework.gb }) |x| _ = try g.adopt(x);
     const z_src = if (joined) |j| j.all else p.z;
     const z_off: c_int = if (joined != null) wd[0] else 0;
     const z_stride = if (joined) |j| ops.shape(j.all)[2] else geo.valueDim();
-    const flat = (try fused.gdnNormGateFused(g.s, r.y, z_src, z_off, z_stride, w.norm_w, c.shared.eps_arr, !geo.sigmoid_gate, geo.hv, geo.dv, 1, c.rows)) orelse return error.SpecTreeUnsupported;
+    const flat = (try fused.gdnNormGateFused(g.s, r.y, z_src, z_off, z_stride, w.norm_w, c.shared.eps_arr, !geo.sigmoid_gate, geo.hv, geo.dv, 1, rows)) orelse return error.SpecTreeUnsupported;
     try state.put(c, .state_seq, .{ .ctx = null });
     try state.put(c, .conv_input, r.conv_input);
     try state.put(c, .state_in, ssm);
@@ -406,9 +415,228 @@ fn treeVerify(w: *const Gdn.Weights, c: *Ctx, p: Proj, ins: gdn_decode.Inputs, s
     try state.put(c, .prework_gb, r.prework.gb);
     if (!fused.gdn_verify_tree_engaged) {
         fused.gdn_verify_tree_engaged = true;
-        log.info("[gdn] verify tree engaged: S={d} Hk={d} Hv={d}\n", .{ c.rows, geo.hk, geo.hv });
+        log.info("[gdn] verify tree engaged: S={d} Hk={d} Hv={d}\n", .{ rows, geo.hk, geo.hv });
     }
-    return row_exact.linear(c.row_exact, g, &w.out, try g.adopt(flat));
+    return .{ .flat = try g.adopt(flat), .conv_input = r.conv_input, .prework = r.prework };
+}
+
+fn sliceProj(w: *const Gdn.Weights, g: *Graph, p: Proj, lo: c_int, hi: c_int) !Proj {
+    if (p.all) |all| {
+        const part = try g.sliceAxis(all, 1, lo, hi);
+        return .{
+            .qkv = try w.in.part(g, part, 0),
+            .z = try w.in.part(g, part, 1),
+            .a = try w.in.part(g, part, 2),
+            .b = try w.in.part(g, part, 3),
+            .all = part,
+        };
+    }
+    return .{
+        .qkv = try g.sliceAxis(p.qkv, 1, lo, hi),
+        .z = try g.sliceAxis(p.z, 1, lo, hi),
+        .a = try g.sliceAxis(p.a, 1, lo, hi),
+        .b = try g.sliceAxis(p.b, 1, lo, hi),
+    };
+}
+
+const GdnCoreOut = struct { flat: Array, conv_out: Array, ssm_out: Array };
+
+/// Runs one solo sequence slice `[1, seq, ...]` through conv1d + delta recurrence + norm-gate.
+/// When `commit_state` is false (one-pass draft half), never writes to `CacheOps`.
+fn runGdnSlice(w: *const Gdn.Weights, c: *Ctx, p: Proj, seq: c_int, conv_init: ?Array, ssm_init: ?Array, capture: bool, commit_state: bool) !GdnCoreOut {
+    const g = c.g;
+    const geo = &w.geo;
+    const value_dim = geo.valueDim();
+    const conv_dim = geo.convDim();
+    const eps = c.shared.eps_arr;
+    const swish = !geo.sigmoid_gate;
+    var conv = conv_init;
+    const ssm = ssm_init;
+
+    // Single-row uncaptured fast path (exact serial decode match for round-0 V=1).
+    if (w.out.rht == null and seq == 1 and !capture and conv != null and ssm != null and geo.kernel == 4 and fused.gdnDecodeRecurEnabled()) fast1: {
+        const r = (try gdn_decode.recur(geo.dec(), gdnInputs(w, p, conv.?, ssm.?, eps), g.s)) orelse break :fast1;
+        try adopt3(g, .{ r.y, r.conv_state, r.ssm_state });
+        const flat = (try fused.gdnNormGateFused(g.s, r.y, p.z, 0, value_dim, w.norm_w, eps, swish, geo.hv, geo.dv, 1, 1)) orelse break :fast1;
+        if (commit_state) {
+            try state.put(c, .conv, r.conv_state);
+            try state.put(c, .ssm, r.ssm_state);
+        }
+        return .{ .flat = try g.adopt(flat), .conv_out = r.conv_state, .ssm_out = r.ssm_state };
+    }
+
+    // Multi-row captured verify fast path.
+    if (w.out.rht == null and seq >= 1 and seq <= gdn_decode.MAX_SEQ and capture and conv != null and ssm != null and geo.kernel == 4 and fused.gdnDecodeRecurEnabled()) fastv: {
+        const ins = gdnInputs(w, p, conv.?, ssm.?, eps);
+        if (fused.gdnVerifyFoldEnabled()) fold: {
+            const f = (try gdn_decode.recurSeqFold(geo.dec(), seq, ins, swish, g.s)) orelse break :fold;
+            try adopt3(g, .{ f.gated, f.conv_input, f.state_seq, f.conv_state, f.ssm_state });
+            if (commit_state) {
+                try state.put(c, .conv_input, f.conv_input);
+                try state.put(c, .state_seq, f.state_seq);
+                try state.put(c, .conv, f.conv_state);
+                try state.put(c, .ssm, f.ssm_state);
+            }
+            return .{ .flat = f.gated, .conv_out = f.conv_state, .ssm_out = f.ssm_state };
+        }
+        const r = (try gdn_decode.recurSeq(geo.dec(), seq, ins, g.s)) orelse break :fastv;
+        try adopt3(g, .{ r.y, r.conv_state, r.ssm_state, r.state_seq });
+        const flat = (try fused.gdnNormGateFused(g.s, r.y, p.z, 0, value_dim, w.norm_w, eps, swish, geo.hv, geo.dv, 1, seq)) orelse break :fastv;
+        if (commit_state) {
+            try state.put(c, .conv_input, try g.concat(&.{ conv.?, p.qkv }, 1));
+            try state.put(c, .state_seq, r.state_seq);
+            try state.put(c, .conv, r.conv_state);
+            try state.put(c, .ssm, r.ssm_state);
+        }
+        return .{ .flat = try g.adopt(flat), .conv_out = r.conv_state, .ssm_out = r.ssm_state };
+    }
+
+    var q_scaled: Array = undefined;
+    var k_scaled: Array = undefined;
+    var v_heads: Array = undefined;
+    var fused_prework = false;
+    var g_fused: ?Array = null;
+    var beta_fused: ?Array = null;
+
+    if (seq <= fused.GDN_FUSED_MAX_ROWS and geo.kernel == 4 and conv != null) blk: {
+        const incoming = conv.?;
+        const pre = (fused.gdnPreworkFused(g.s, .{
+            .qkv = p.qkv,
+            .qkv_off = 0,
+            .qkv_stride = conv_dim,
+            .b = p.b,
+            .b_off = 0,
+            .b_stride = geo.hv,
+            .a = p.a,
+            .a_off = 0,
+            .a_stride = geo.hv,
+            .A_log = w.A_log,
+            .dt_bias = w.dt_bias,
+            .conv_state = incoming,
+            .conv_w = w.conv_w,
+            .q_scale = geo.q_scale,
+            .k_scale = geo.k_scale,
+            .qk_eps = geo.qk_eps,
+            .hk = geo.hk,
+            .hv = geo.hv,
+            .dk = geo.dk,
+            .dv = geo.dv,
+            .seq = seq,
+            .batch = 1,
+            .gate = true,
+            .g_dtype = gdn_decode.gateDtype(ops.dtype(p.qkv), geo.state),
+        }) catch null) orelse break :blk;
+        try adopt3(g, .{ pre.q, pre.k, pre.v, pre.conv_state, pre.g, pre.beta });
+        if (capture and commit_state) try state.put(c, .conv_input, try g.concat(&.{ incoming, p.qkv }, 1));
+        conv = pre.conv_state;
+        q_scaled = pre.q;
+        k_scaled = pre.k;
+        v_heads = pre.v;
+        fused_prework = true;
+        if (fused.gdnDecodeFusedEnabled()) {
+            g_fused = pre.g;
+            beta_fused = pre.beta;
+        }
+    }
+
+    if (!fused_prework) {
+        const cv = try conv1d.run(g, p.qkv, conv, w.conv_w, null, 1, conv_dim, geo.kernel, true);
+        conv = cv.window;
+        if (capture and commit_state) try state.put(c, .conv_input, cv.input);
+        const kd = geo.keyDim();
+        const q_flat = try g.slice(cv.y, &.{ 0, 0, 0 }, &.{ 1, seq, kd });
+        const k_flat = try g.slice(cv.y, &.{ 0, 0, kd }, &.{ 1, seq, kd * 2 });
+        const v_flat = try g.slice(cv.y, &.{ 0, 0, kd * 2 }, &.{ 1, seq, kd * 2 + value_dim });
+        const q_heads = try g.reshape(q_flat, &.{ 1, seq, geo.hk, geo.dk });
+        const k_heads = try g.reshape(k_flat, &.{ 1, seq, geo.hk, geo.dk });
+        v_heads = try g.reshape(v_flat, &.{ 1, seq, geo.hv, geo.dv });
+        q_scaled = try g.mul(try g.rmsNorm(q_heads, geo.ones, geo.qk_eps), geo.q_scale);
+        k_scaled = try g.mul(try g.rmsNorm(k_heads, geo.ones, geo.qk_eps), geo.k_scale);
+    }
+    if (commit_state) try state.put(c, .conv, conv.?);
+
+    const gate = g_fused orelse try gdnGate(g, geo, w.A_log, p.a, w.dt_bias);
+    const beta = beta_fused orelse try g.sigmoid(p.b);
+    const ssm_in = ssm orelse try g.zeros(&.{ 1, geo.hv, geo.dv, geo.dk }, geo.state);
+    const in_dtype = ops.dtype(q_scaled);
+    const state_dtype = ops.dtype(ssm_in);
+    const out_dtype: Dtype = if (in_dtype == .float16) .float16 else .bfloat16;
+    var y: Array = undefined;
+    var ssm_out: Array = undefined;
+
+    if (!mlx.streamIsGpu(g.s)) {
+        const r = (try kernels.gdnRecurCuda(g.s, q_scaled, k_scaled, v_heads, gate, beta, ssm_in, false, capture, out_dtype)) orelse
+            try kernels.gdnRecurOps(g.s, q_scaled, k_scaled, v_heads, gate, beta, ssm_in, false, capture, out_dtype);
+        y = try g.adopt(r.y);
+        ssm_out = try g.adopt(r.state);
+        if (commit_state) {
+            try state.put(c, .ssm, ssm_out);
+            if (capture) try state.put(c, .state_seq, try g.adopt(r.state_seq));
+        }
+    } else if (capture) {
+        const outs = try recurrence(g, geo, .stock, 0, &.{ q_scaled, k_scaled, v_heads, gate, beta, ssm_in }, 1, seq, true, in_dtype, state_dtype, out_dtype);
+        y = outs[0];
+        ssm_out = outs[2];
+        if (commit_state) {
+            try state.put(c, .state_seq, outs[1]);
+            try state.put(c, .ssm, ssm_out);
+        }
+    } else {
+        const outs = try recurrence(g, geo, .stock, 0, &.{ q_scaled, k_scaled, v_heads, gate, beta, ssm_in }, 1, seq, false, in_dtype, state_dtype, out_dtype);
+        y = outs[0];
+        ssm_out = outs[1];
+        if (commit_state) try state.put(c, .ssm, ssm_out);
+    }
+
+    if (fused_prework) {
+        if (try fused.gdnNormGateFused(g.s, y, p.z, 0, value_dim, w.norm_w, eps, swish, geo.hv, geo.dv, 1, seq)) |flat|
+            return .{ .flat = try g.adopt(flat), .conv_out = conv.?, .ssm_out = ssm_out };
+    }
+    const z_heads = try g.reshape(p.z, &.{ 1, seq, geo.hv, geo.dv });
+    const y_normed = try g.rmsNorm(y, w.norm_w, c.shared.eps);
+    const gated = if (geo.sigmoid_gate)
+        try g.mul(y_normed, try g.sigmoid(z_heads))
+    else
+        try g.mul(try g.mul(z_heads, try g.sigmoid(z_heads)), y_normed);
+    return .{ .flat = try g.reshape(gated, &.{ 1, seq, value_dim }), .conv_out = conv.?, .ssm_out = ssm_out };
+}
+
+/// One-pass SoloSpec GDN: V rows `[0..v_rows)` run verify with state capture/update; D rows `[v_rows..seq)`
+/// run from post-root state without touching committed GDN state; one `w.out` projects `[V | D]` with row-sliced LoRA.
+fn mixOnePass(w: *const Gdn.Weights, c: *Ctx, p: Proj, conv: ?Array, ssm: ?Array) !Array {
+    const g = c.g;
+    const geo = &w.geo;
+    const v_rows: c_int = @intCast(c.onepass_verify_rows);
+    const d_rows: c_int = c.rows - v_rows;
+    const p_v = try sliceProj(w, g, p, 0, v_rows);
+    const p_d = try sliceProj(w, g, p, v_rows, c.rows);
+
+    var flat_v: Array = undefined;
+    var conv_d = conv;
+    var ssm_d = ssm;
+    if (c.tree) |t| {
+        if (w.out.rht != null or conv == null or ssm == null or geo.kernel != 4 or v_rows > gdn_decode.MAX_SEQ or !fused.gdnDecodeRecurEnabled())
+            return error.SpecTreeUnsupported;
+        const tv = try treeVerifyCore(w, c, p_v, gdnInputs(w, p_v, conv.?, ssm.?, c.shared.eps_arr), ssm.?, t.table, v_rows);
+        flat_v = tv.flat;
+        // Advance draft seed past row 0 (the committed pending token) without mutating stored state.
+        const p_root = try sliceProj(w, g, p, 0, 1);
+        if (try gdn_decode.recur(geo.dec(), gdnInputs(w, p_root, conv.?, ssm.?, c.shared.eps_arr), g.s)) |r0| {
+            try adopt3(g, .{ r0.y, r0.conv_state, r0.ssm_state });
+            conv_d = r0.conv_state;
+            ssm_d = r0.ssm_state;
+        }
+    } else {
+        const cap_v = v_rows > 1 and c.capture_spec;
+        const vr = try runGdnSlice(w, c, p_v, v_rows, conv, ssm, cap_v, true);
+        flat_v = vr.flat;
+        conv_d = vr.conv_out;
+        ssm_d = vr.ssm_out;
+    }
+
+    const dr = try runGdnSlice(w, c, p_d, d_rows, conv_d, ssm_d, false, false);
+    const flat = try g.concat(&.{ flat_v, dr.flat }, 1);
+    return row_exact.linear(c.row_exact, g, &w.out, flat);
 }
 
 /// The decay gate `[B, S, Hv]`: the compiled closure where one was built, else the chain.

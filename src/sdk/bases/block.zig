@@ -92,6 +92,9 @@ pub const Ctx = struct {
     offload: ?*const abi.Offload = null,
     /// A verify whose rows form a draft tree (`Forward.tree`); null = a chain.
     tree: ?Tree = null,
+    /// One-pass SoloSpec split: rows `[0 .. onepass_verify_rows)` verify causally/tree and update KV/GDN state;
+    /// rows `[onepass_verify_rows .. rows)` draft bidirectionally over prefix+V+D without mutating committed state.
+    onepass_verify_rows: u32 = 0,
     /// Tensor-parallel collective context; inactive (`world_size == 1`) when standalone.
     tp: @import("tp.zig").Tp = .{},
 

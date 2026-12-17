@@ -57,6 +57,8 @@ pub const Run = struct {
     mrope: ?[2]Array = null,
     /// `Ctx.tree` (`Forward.tree`).
     tree: ?block.Tree = null,
+    /// `Ctx.onepass_verify_rows` (`Forward.onepass_verify_rows`).
+    onepass_verify_rows: u32 = 0,
     /// Hand the residual to the GPU every this many layers (`Forward.pipeline_every`; 0 = never).
     pipeline_every: u32 = 0,
     /// Media rows spliced after the embedding at the placeholder ids, from row `media_offset` (`Forward.media`).
@@ -76,7 +78,7 @@ pub const Run = struct {
     stage: Stage = .whole,
 
     pub fn ctx(r: *const Run, g: *Graph, shared: *const block.Shared) Ctx {
-        return .{ .g = g, .mode = r.mode, .rows = r.rows, .slots = r.slots, .positions = r.positions, .caches = r.caches, .cache_ops = r.cache_ops, .shared = shared, .mask = r.mask, .mask_add = r.mask_add, .mask_add_global_only = r.mask_add_global_only, .bidirectional = r.bidirectional, .capture_spec = r.capture_spec, .mrope = r.mrope, .row_exact = r.row_exact, .offload = r.offload, .tree = r.tree, .tp = r.tp };
+        return .{ .g = g, .mode = r.mode, .rows = r.rows, .slots = r.slots, .positions = r.positions, .caches = r.caches, .cache_ops = r.cache_ops, .shared = shared, .mask = r.mask, .mask_add = r.mask_add, .mask_add_global_only = r.mask_add_global_only, .bidirectional = r.bidirectional, .capture_spec = r.capture_spec, .mrope = r.mrope, .row_exact = r.row_exact, .offload = r.offload, .tree = r.tree, .onepass_verify_rows = r.onepass_verify_rows, .tp = r.tp };
     }
 
     /// The embedded rows `h` with the media rows at their placeholders (a prompt chunk only, as the engine splices).
@@ -249,6 +251,11 @@ fn run(comptime Base: type, m: *Model(Base), f: *const abi.Forward, out: *abi.Fo
         const bidir_block = f.mode == .verify and f.tree.table.ctx == null;
         if (slots != 1 or (!bidir_block and (f.positions.slice()[0] != 0 or f.row_exact))) return error.BidirectionalNeedsWholePrompt;
     }
+    const onepass_v = f.onepassVerifyRows();
+    if (onepass_v > 0) {
+        if (!(@hasDecl(Base, "serves_bidirectional") and Base.serves_bidirectional)) return error.BidirectionalUnsupported;
+        if (slots != 1 or f.mode != .verify or bidirectional or onepass_v >= f.rows) return error.OnePassInvalidShape;
+    }
     var g = Graph.init(m.a, m.s);
     defer g.deinit();
     const embeds: abi.Array = if (stage == .head) f.hidden_in else f.embeds;
@@ -288,6 +295,7 @@ fn run(comptime Base: type, m: *Model(Base), f: *const abi.Forward, out: *abi.Fo
             .table = .{ .ctx = f.tree.table.ctx },
             .attn = .{ .depth = .{ .ctx = f.tree.depth.ctx }, .path = .{ .ctx = f.tree.path.ctx }, .max_depth = f.tree.max_depth },
         },
+        .onepass_verify_rows = onepass_v,
         .pipeline_every = f.pipeline_every,
         .prompt_checkpoints = promptCheckpoints(f),
         .tp = m.tp,

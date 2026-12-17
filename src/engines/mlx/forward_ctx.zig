@@ -229,6 +229,10 @@ pub const ForwardCtx = struct {
 
     /// Bidirectional block attention over cached prefix (`Forward.bidirectional`), used by SoloSpec draft passes.
     bidirectional: bool = false,
+    /// First sequence row that applies `adapter_id`'s LoRA delta (`Forward.adapter_row_start`).
+    adapter_row_start: u32 = 0,
+    /// One-pass SoloSpec verify/draft split (`Forward.onepass_verify_rows`); 0 = normal forward.
+    onepass_verify_rows: u32 = 0,
     /// The shell's own sequence (`defaultCtx`, rebuilt per call): one id across its forwards.
     pub const shell_slot: u32 = std.math.maxInt(u32);
 };
