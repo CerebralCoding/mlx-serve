@@ -952,6 +952,7 @@ test "mlxPropsSettingsWithProfile overrides no-model defaults with loaded model 
     lm.transformer = null;
     lm.engine = null;
     lm.dflash = null;
+    lm.solospec = null;
     lm.mtp_depth = 4;
     // Non-null opaque handles simulate a loaded MTP head and assistant drafter.
     lm.mtp = @ptrFromInt(8);
@@ -975,4 +976,7 @@ test "mlxPropsSettingsWithProfile overrides no-model defaults with loaded model 
     try testing.expectApproxEqAbs(@as(f32, 0.5), loaded.sampling_defaults.thinking_temperature.?, 1e-4);
     try testing.expectApproxEqAbs(@as(f32, 0.85), loaded.sampling_defaults.top_p.?, 1e-4);
     try testing.expectEqual(@as(?u32, 30), loaded.sampling_defaults.top_k);
+
+    lm.solospec = @ptrFromInt(8);
+    try testing.expectEqualStrings("solospec", mlxPropsSettingsWithProfile(&lm, profile).drafter);
 }
