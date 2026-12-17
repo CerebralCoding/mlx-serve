@@ -626,7 +626,9 @@ pub fn serve(
     if (serverState().server_config.default_enable_pld) {
         log.info("PLD speculative decoding: ENABLED (draft_len={d}, key_len={d}; default for new requests)\n", .{ serverState().server_config.default_pld_draft_len, serverState().server_config.default_pld_key_len });
     }
-    if (scheduler.dflash != null) {
+    if (scheduler.solospec != null) {
+        log.info("SoloSpec speculative decoding: ENABLED (block_size={d}; default for new requests)\n", .{scheduler.drafter_block_size});
+    } else if (scheduler.dflash != null) {
         log.info("DFlash speculative decoding: ENABLED (block_size={d}; default for new requests)\n", .{scheduler.drafter_block_size});
     } else if (scheduler.drafter != null and scheduler.dflash == null) {
         log.info("Drafter speculative decoding: ENABLED (block_size={d}; default for new requests)\n", .{scheduler.drafter_block_size});

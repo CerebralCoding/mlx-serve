@@ -251,7 +251,7 @@ fn holds(cfg: *const @import("../../sdk/config/model.zig").ModelConfig, r: Reque
 fn submit(sch: *Scheduler, entry: *LoadedModel, cache: ?*prefix_cache_mod.HotPrefixCache, ids: []const u32, r: Request) !*Slot {
     const cfg = entry.config.?;
     // The request-level defaults of `host/api/request_options.zig`; the engine picks one mode from them.
-    const sidecar = entry.dflash != null or (entry.drafter != null and !cfg.isMoe() and !cfg.has_hybrid_layers);
+    const sidecar = entry.dflash != null or entry.solospec != null or (entry.drafter != null and !cfg.isMoe() and !cfg.has_hybrid_layers);
     const kv_attn = request_options.resolveKvAttnFlags(cfg, null, ids.len, null);
     const slot = try scheduler_mod.submitNow(sch, .{
         .model = entry,
@@ -265,6 +265,7 @@ fn submit(sch: *Scheduler, entry: *LoadedModel, cache: ?*prefix_cache_mod.HotPre
         .enable_drafter = sidecar,
         .drafter = if (sidecar) entry.drafter else null,
         .dflash = if (sidecar) entry.dflash else null,
+        .solospec = if (sidecar) entry.solospec else null,
         .drafter_block_size = entry.drafter_block_size,
         .enable_mtp = true,
         .mtp = entry.mtp,

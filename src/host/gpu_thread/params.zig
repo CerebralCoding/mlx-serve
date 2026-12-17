@@ -190,6 +190,7 @@ pub const SubmitParams = struct {
     /// request switch (a model loads at most ONE of drafter/dflash);
     /// `drafter_block_size` carries the dflash-resolved block size too.
     dflash: ?*handles.DflashModel = null,
+    solospec: ?*handles.SoloSpecModel = null,
     drafter_block_size: u32 = 4,
     enable_mtp: bool = false,
     allow_batch_mtp: bool = true,

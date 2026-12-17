@@ -60,6 +60,7 @@ pub fn loadGguf(sch: *Scheduler, params: anytype, route: GgufRoute) !void {
     sch.vision_encoder = null;
     sch.drafter = null;
     sch.dflash = null;
+    sch.solospec = null;
     publishHotCacheResidency(sch);
     if (scheduler_mod.hot_cache_budget_invalidate) |f| f();
 }
@@ -241,6 +242,7 @@ fn install(sch: *Scheduler, params: anytype, s: *Served, drafter_path: []const u
     entry.vision_encoder = null;
     entry.drafter = null;
     entry.dflash = null;
+    entry.solospec = null;
     entry.drafter_block_size = 0;
     entry.drafter_path = drafter_path;
     entry.prefix_cache = null;

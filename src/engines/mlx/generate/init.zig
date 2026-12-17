@@ -184,6 +184,8 @@ pub fn initWithOptions(
         options.mtp = null;
         options.dflash_enabled = false;
         options.dflash = null;
+        options.solospec_enabled = false;
+        options.solospec = null;
     }
     const s = xfm.s;
     // Per-slot ForwardCtx (Phase 2). Stored by value on the Generator;
@@ -371,6 +373,7 @@ pub fn initWithOptions(
     // freshly forwarded tail (`base_pos = ssm_cp_offset`) — sliding-
     // window semantics, same rule as the MTP history.
     const dflash_active = options.dflash_enabled and options.dflash != null;
+    const solospec_active = options.solospec_enabled and options.solospec != null;
     var dflash_ctx: ?dflash_mod.DflashCtx = if (!dflash_active)
         null
     else if (options.dflash_ctx_restored) |restored| blk: {
@@ -1107,7 +1110,7 @@ pub fn initWithOptions(
     // token forwarded; first sampled token deferred). The lazy
     // pre-forward path below would over-advance the cache and corrupt
     // every verify forward.
-    if (drafter_active or pld_active or mtp_active or dspark_active or dflash_active) {
+    if (drafter_active or pld_active or mtp_active or dspark_active or dflash_active or solospec_active) {
         const sample_lazy = sampleTokenLazy(logits, sampling, s);
         _ = mlx.mlx_array_free(logits);
         try mlx.check(mlx.mlx_array_eval(sample_lazy));
@@ -1168,6 +1171,7 @@ pub fn initWithOptions(
             .drafter_block_size = options.drafter_block_size,
             .dflash = if (dflash_active) options.dflash else null,
             .dflash_ctx = dflash_ctx,
+            .solospec = if (solospec_active) options.solospec else null,
             .dflash_block_size = dflash_bs,
             .dflash_pol = if (dflash_active and options.dflash_policy) .{ .plain = .seeded } else null,
             .dflash_min_accepted_per_round = options.dflash_min_accepted_per_round,

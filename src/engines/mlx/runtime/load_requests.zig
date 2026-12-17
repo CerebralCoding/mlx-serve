@@ -221,6 +221,7 @@ pub fn unloadEntry(sch: *Scheduler, entry: *LoadedModel) void {
         sch.vision_encoder = null;
         sch.drafter = null;
         sch.dflash = null;
+        sch.solospec = null;
         if (scheduler_mod.hot_cache_budget_invalidate) |f| f();
     }
     publishHotCacheResidency(sch);

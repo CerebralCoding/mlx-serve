@@ -227,6 +227,8 @@ pub const ForwardCtx = struct {
     adopt_len: u64 = 0,
     plugin_owed: abi.Owed = .none,
 
+    /// Bidirectional block attention over cached prefix (`Forward.bidirectional`), used by SoloSpec draft passes.
+    bidirectional: bool = false,
     /// The shell's own sequence (`defaultCtx`, rebuilt per call): one id across its forwards.
     pub const shell_slot: u32 = std.math.maxInt(u32);
 };

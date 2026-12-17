@@ -302,7 +302,7 @@ pub fn handleCompletions(
     const pld_explicit_in_json: bool = root.get("enable_pld") != null;
     var enable_pld: bool = requestPld(root, lm);
     const drafter_explicit_in_json: bool = root.get("enable_drafter") != null;
-    var enable_drafter = requestEnableDrafter(root.get("enable_drafter"), lm.drafter != null, lm.dflash != null, config.isMoe(), config.has_hybrid_layers);
+    var enable_drafter = requestEnableDrafter(root.get("enable_drafter"), lm.drafter != null, lm.dflash != null or lm.solospec != null, config.isMoe(), config.has_hybrid_layers);
     if (enable_drafter and enable_pld) enable_pld = false;
     const allow_batch_mtp = if (root.get("enable_batch_mtp")) |v| v != .bool or v.bool else true;
     var enable_mtp: bool = if (root.get("enable_mtp")) |v|
@@ -364,7 +364,7 @@ pub fn handleCompletions(
             // that cannot see output echo — and llmprobe/bench bodies cannot
             // carry enable_drafter:true. The gemma cross-attention drafter
             // (0.55x measured on novel) keeps the gate.
-            if (enable_drafter and !drafter_explicit_in_json and lm.dflash == null) {
+            if (enable_drafter and !drafter_explicit_in_json and !lm.hasBlockDrafter()) {
                 log.info("  drafter=disabled (ngram-score={d:.3} < gate threshold {d:.3})\n", .{ score, spec_gate_threshold });
                 enable_drafter = false;
             }
@@ -433,7 +433,7 @@ fn handleNonStreamingCompletion(
     // Spec dispatch: `requestSpecModes` (DFlash > MTP > drafter > PLD).
     // logprobs needs every step's own distribution, so it disables speculation
     // here exactly as it does on chat.
-    const spec = requestSpecModes(enable_pld, enable_drafter, enable_mtp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.shapesLogits(), logprobs_n, requestHasCompany());
+    const spec = requestSpecModes(enable_pld, enable_drafter, enable_mtp, lm.drafter != null, lm.dflash != null or lm.solospec != null, mtpCapable(lm), sampling.shapesLogits(), logprobs_n, requestHasCompany());
     const use_mtp = spec.use_mtp or spec.use_mtp_standby;
     const use_drafter = spec.use_drafter;
     const use_pld = spec.use_pld;
@@ -537,7 +537,7 @@ fn handleStreamingCompletion(
     const created_ts = nowSecs(stream.io);
     var timer = Stopwatch.init(stream.io);
 
-    const stream_mode = pickStreamMode(enable_pld, enable_drafter, enable_mtp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.shapesLogits(), logprobs_n, requestHasCompany());
+    const stream_mode = pickStreamMode(enable_pld, enable_drafter, enable_mtp, lm.drafter != null, lm.dflash != null or lm.solospec != null, mtpCapable(lm), sampling.shapesLogits(), logprobs_n, requestHasCompany());
     if (stream_mode == .pld) log.info("  pld=enabled (streaming, draft_len={d}, key_len={d})\n", .{ http_server.serverState().server_config.default_pld_draft_len, http_server.serverState().server_config.default_pld_key_len });
     if (stream_mode == .drafter) log.info("  drafter=enabled (streaming, block_size={d})\n", .{lm.drafter_block_size});
     if (stream_mode == .mtp) log.info("  mtp=enabled (streaming, depth={d})\n", .{lm.mtp_depth});
@@ -563,6 +563,7 @@ fn handleStreamingCompletion(
         .enable_drafter = stream_mode == .drafter,
         .drafter = if (stream_mode == .drafter) lm.drafter else null,
         .dflash = if (stream_mode == .drafter) lm.dflash else null,
+        .solospec = if (stream_mode == .drafter) lm.solospec else null,
         .drafter_block_size = lm.drafter_block_size,
         .allow_batch_mtp = allow_batch_mtp,
         .enable_mtp = stream_mode == .mtp,

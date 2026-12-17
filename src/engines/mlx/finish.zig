@@ -11,7 +11,7 @@ const publishHotCacheResidency = @import("cache/budget.zig").publishHotCacheResi
 const commitSlotIfApplicable = @import("commit.zig").commitSlotIfApplicable;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const Slot = @import("slot.zig").Slot;
-const specTickMode = @import("spec/wiring.zig").specTickMode;
+const slotSpecMode = @import("spec/wiring.zig").slotSpecMode;
 const plugin_settle = @import("plugin/settle.zig");
 const plugin_driver = @import("plugin/driver.zig");
 const Transformer = @import("transformer.zig").Transformer;
@@ -89,16 +89,7 @@ fn formatShortGen(
 /// A one-word answer and a block-path handling bug look identical until the ids are named.
 fn logShortGen(slot: *Slot, reason: []const u8) void {
     const gen = if (slot.legacy_gen) |*g| g else return;
-    const mode = specTickMode(
-        slot.enable_mtp,
-        gen.mtp != null,
-        slot.enable_drafter,
-        gen.drafter != null,
-        gen.dflash != null,
-        slot.enable_pld,
-        gen.pld_enabled,
-        gen.dspark_enabled,
-    );
+    const mode = slotSpecMode(slot, gen);
     const ids = gen.generated_ids.items;
     const decoded: ?[]u8 = if (slot.model.tokenizer) |tok|
         (tok.decode(slot.allocator, ids, false) catch null)

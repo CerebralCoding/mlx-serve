@@ -34,8 +34,10 @@ const plugin_head = @import("plugin/head.zig");
 const plugin_media = @import("plugin/media.zig");
 const DrafterModel = drafter_mod.DrafterModel;
 const dflash_mod = @import("spec/dflash/dflash.zig");
+const solospec_mod = @import("spec/solospec/solospec.zig");
 const round_cost_mod = @import("spec/round_cost.zig");
 const DflashModel = dflash_mod.DflashModel;
+const SoloSpecModel = solospec_mod.SoloSpecModel;
 const VisionEncoder = vision_mod.VisionEncoder;
 const Weights = model_mod.Weights;
 const ModelRegistry = model_registry_mod.ModelRegistry;
@@ -247,6 +249,23 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         try model_mod.narrowHadamardPackTables(params.config, weights_ptr, mlx.gpuStream());
     }
 
+    // Register a SoloSpec runtime draft adapter before plugin.load so the plugin attaches its LoRA
+    // under SOLOSPEC_ADAPTER_ID while leaving the base trunk unadapted for verify/AR passes.
+    const drafter_pre: []const u8 = chosen_drafter orelse in_dir_drafter orelse "";
+    const is_solospec_pre = drafter_pre.len > 0 and solospec_mod.probeIsSoloSpec(sch.io, sch.allocator, drafter_pre);
+    var solospec_draft_registered = false;
+    if (is_solospec_pre) {
+        if (params.config.plugin) |pb| {
+            if (pb.parsed.caps.lora and pb.parsed.caps.spec_tree and pb.parsed.spec.native_stages == 0) {
+                lora_stack.setDraftAdapter(params.model_dir, solospec_mod.SOLOSPEC_ADAPTER_ID, drafter_pre);
+                solospec_draft_registered = true;
+            } else {
+                log.warn("[solospec] {s} ({s}) does not support SoloSpec runtime LoRA + spec_tree — SoloSpec skipped\n", .{ params.model_dir, pb.table.name.slice() });
+            }
+        }
+    }
+    defer if (solospec_draft_registered) lora_stack.clearDraftAdapter();
+
     // Transformer — owns the bulk of the GPU memory.
     const xfm_ptr = try sch.allocator.create(Transformer);
     errdefer sch.allocator.destroy(xfm_ptr);
@@ -392,6 +411,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // to the Gemma cross-attention drafter loader.
     var drafter_ptr: ?*DrafterModel = null;
     var dflash_ptr: ?*DflashModel = null;
+    var solospec_ptr: ?*SoloSpecModel = null;
     errdefer if (drafter_ptr) |d| {
         d.deinit();
         sch.allocator.destroy(d);
@@ -399,6 +419,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     errdefer if (dflash_ptr) |d| {
         d.deinit();
         sch.allocator.destroy(d);
+    };
+    errdefer if (solospec_ptr) |ss| {
+        ss.deinit();
+        sch.allocator.destroy(ss);
     };
     const drafter_found: []const u8 = chosen_drafter orelse in_dir_drafter orelse "";
     const drafter_dir: []const u8 = if (drafter_found.len == 0) "" else switch (sidecarUse(served, served and xfm_ptr.plugin.?.drafters, if (served) plugin_driver.nativeStages(xfm_ptr) else 0)) {
@@ -412,7 +436,38 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             break :blk "";
         },
     };
-    if (drafter_dir.len > 0 and dflash_mod.probeIsDflash(sch.io, sch.allocator, drafter_dir)) {
+    if (drafter_dir.len > 0 and solospec_mod.probeIsSoloSpec(sch.io, sch.allocator, drafter_dir)) {
+        if (params.config.plugin) |pb| {
+            if (pb.parsed.caps.lora and pb.parsed.caps.spec_tree and solospec_draft_registered) {
+                const ss = try sch.allocator.create(SoloSpecModel);
+                ss.* = solospec_mod.loadSoloSpec(sch.io, sch.allocator, mlx.gpuStream(), drafter_dir) catch |err| {
+                    sch.allocator.destroy(ss);
+                    log.err("Failed to load SoloSpec drafter at {s}: {s}\n", .{ drafter_dir, @errorName(err) });
+                    return err;
+                };
+                ss.bind(xfm_ptr, params.tok) catch |err| {
+                    ss.deinit();
+                    sch.allocator.destroy(ss);
+                    log.err("SoloSpec drafter at {s} is incompatible with target: {s}\n", .{ drafter_dir, @errorName(err) });
+                    return err;
+                };
+                solospec_ptr = ss;
+                const max_bs: u32 = if (ss.litetree) |*lt| @min(lt.cfg.depth + 1, solospec_mod.config.MAX_BLOCK_SIZE) else solospec_mod.config.MAX_BLOCK_SIZE;
+                sch.drafter_block_size = if (params.draft_block_size_explicit)
+                    @max(@as(u32, 2), @min(params.draft_block_size, max_bs))
+                else
+                    @min(ss.config.block_size, max_bs);
+                log.info("SoloSpec drafter ready (block_size={d}, litetree={}, carry_k={d}, mask_id={d}).\n", .{
+                    sch.drafter_block_size,
+                    ss.litetree != null,
+                    ss.config.carry_k,
+                    ss.mask_token_id,
+                });
+                const tiled_bytes = try xfm_ptr.tileLaneWeights();
+                if (tiled_bytes > 0) log.info("[lane] trunk projections tiled in place ({d:.1} GB, no copy)\n", .{@as(f64, @floatFromInt(tiled_bytes)) / (1 << 30)});
+            }
+        }
+    } else if (drafter_dir.len > 0 and dflash_mod.probeIsDflash(sch.io, sch.allocator, drafter_dir)) {
         {
             const d = try sch.allocator.create(DflashModel);
             d.* = dflash_mod.loadDflash(sch.io, sch.allocator, mlx.gpuStream(), drafter_dir) catch |err| {
@@ -818,7 +873,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         params.entry.load_progress.begin(.warming_up, 0, io_util.nowMsMonotonic(sch.io));
         const warmup_start = std.Io.Timestamp.now(sch.io, .awake);
         // The widest block a round verifies on this load: a sidecar's, the head's depth, or a lookup's draft.
-        const sidecar_rows: u32 = if (dflash_ptr != null or drafter_ptr != null) sch.drafter_block_size else 0;
+        const sidecar_rows: u32 = if (dflash_ptr != null or solospec_ptr != null or drafter_ptr != null) sch.drafter_block_size else 0;
         const head_rows: u32 = if (mtp_enabled and (mtp_ptr != null or plugin_mtp != null))
             generate_mod.Generator.resolveMtpDepthCapForProfile(params.config.mtpDepth(params.mtp_depth), mtp_cost_profile)
         else
@@ -861,6 +916,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     entry.vision_encoder = vision_ptr;
     entry.drafter = drafter_ptr;
     entry.dflash = dflash_ptr;
+    entry.solospec = solospec_ptr;
     if (entry.config) |c| c.drafter_ctx_bytes_per_token = if (dflash_ptr) |d| dflash_mod.ctxBytesPerToken(&d.config) else 0;
     entry.drafter_block_size = sch.drafter_block_size;
     const head_ref: ?generate_mod.MtpHeadRef = if (mtp_ptr) |h|
@@ -885,7 +941,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // from what was actually resolved — `drafter_loaded` and `drafter_path`
     // must not disagree about the same sidecar.
     if (drafter_path_owned.len == 0 and drafter_dir.len > 0 and
-        (dflash_ptr != null or drafter_ptr != null))
+        (dflash_ptr != null or solospec_ptr != null or drafter_ptr != null))
     {
         drafter_path_owned = try sch.allocator.dupe(u8, drafter_dir);
     }
@@ -1048,6 +1104,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     sch.vision_encoder = vision_ptr;
     sch.drafter = drafter_ptr;
     sch.dflash = dflash_ptr;
+    sch.solospec = solospec_ptr;
     // The connection thread bills chat against the view, so a model that cannot chat never takes it.
     if (entry.prefix_cache) |hc| {
         if (ModelRegistry.chatCapable(entry)) sch.hot_prefix_cache = hc;

@@ -40,7 +40,7 @@ const postEvictionPrefillChunk = @import("scheduler/params.zig").postEvictionPre
 const adaptiveChunkWidthFor = @import("scheduler/params.zig").adaptiveChunkWidthFor;
 const Slot = @import("slot.zig").Slot;
 const dflashGateMinimum = @import("spec/dflash_gate.zig").dflashGateMinimum;
-const specInitWiring = @import("spec/wiring.zig").specInitWiring;
+const specInitWiringWithSoloSpec = @import("spec/wiring.zig").specInitWiringWithSoloSpec;
 const publishLiveKvResidency = @import("step.zig").publishLiveKvResidency;
 const scheduler_mod = @import("scheduler.zig");
 const intree = @import("plugin/intree.zig");
@@ -251,7 +251,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         (intree.dsv4(slot.model.transformer.?) != null or intree.dsv41(slot.model.transformer.?) != null or plugin_driver.nativeDrafter(slot.model.transformer.?) != null);
     const module_spec_rollback = slot.model.transformer != null and
         slot.model.transformer.?.moduleStateSpecRollback();
-    const wiring = specInitWiring(
+    const wiring = specInitWiringWithSoloSpec(
         owns_module_state,
         module_spec_rollback,
         has_native_draft,
@@ -260,12 +260,14 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         slot.enable_drafter,
         slot.drafter != null,
         slot.dflash != null,
+        slot.solospec != null,
         slot.enable_pld,
     );
     const use_mtp = wiring.use_mtp;
     const pr_group = @import("batched/prefill_rows.zig").forSlot(slot);
     const use_drafter = wiring.use_drafter;
     const use_dflash = wiring.use_dflash;
+    const use_solospec = wiring.use_solospec;
     // Resident MTP head for lazy fallback inside DFlashPol when both are loaded.
     // Gated on M5 NAX (measured silicon) so non-NAX default behaviour stays unchanged;
     // no MTP prefill runs up front (mtp_cache initializes lazily only if DFlash falls back).
@@ -581,7 +583,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         .kv_bits = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits,
         .repeats = slot.sampling.repeats(),
         .seed = slot.sampling.seed,
-        .spec = if (use_dflash) .dflash else if (use_mtp) .mtp else if (use_drafter) .drafter else if (use_pld) .pld else .off,
+        .spec = if (use_solospec) .dflash else if (use_dflash) .dflash else if (use_mtp) .mtp else if (use_drafter) .drafter else if (use_pld) .pld else .off,
         .solo_rounds = @import("batching/verdict.zig").slotSingleFlight(sch.no_batched_decode, slot),
     });
     // Per-chunk prefill width context. Stack-scoped like `interleave_ctx`.
@@ -624,6 +626,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             .drafter_block_size = slot.drafter_block_size,
             .dflash_enabled = use_dflash,
             .dflash = if (use_dflash) slot.dflash else null,
+            .solospec_enabled = use_solospec,
+            .solospec = if (use_solospec) slot.solospec else null,
             .dflash_policy = use_dflash and generate_mod.Generator.dflashPolicyFor(slot.model.config.?),
             // The dflash-resolved block rides the shared drafter_block_size.
             .dflash_block_size = slot.drafter_block_size,
@@ -647,7 +651,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             // exactly prompt_len with t1 NOT in cache. Generator.next's
             // transition shim sync-forwards [t1] on the first decode call.
             // PLD/drafter/MTP init paths already skip preforward unconditionally.
-            .skip_lazy_preforward = !use_pld and !use_drafter and !use_mtp and !use_dflash,
+            .skip_lazy_preforward = !use_pld and !use_drafter and !use_mtp and !use_dflash and !use_solospec,
             .speech = slot.speech,
             .ssm_checkpoint_stride = cp_stride,
             .ssm_checkpoint_max = cp_max,

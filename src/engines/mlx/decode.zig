@@ -33,7 +33,7 @@ const runMtpGroups = @import("spec/mtp_groups.zig").runMtpGroups;
 const dspark_group = @import("spec/dspark_group.zig");
 const native_group = @import("spec/native_group.zig");
 const SpecTickMode = @import("spec/wiring.zig").SpecTickMode;
-const specTickMode = @import("spec/wiring.zig").specTickMode;
+const slotSpecMode = @import("spec/wiring.zig").slotSpecMode;
 const plannerOutputClock = @import("spec/wiring.zig").plannerOutputClock;
 const publishSpeculativeBlock = @import("spec/wiring.zig").publishSpeculativeBlock;
 const loopGuardTick = @import("loop_stop.zig").loopGuardTick;
@@ -309,16 +309,7 @@ fn runSingleDecodeTickInner(sch: *Scheduler, slot: *Slot) !void {
     // disabled branch is also where the mid-request RE-ENABLE check lives
     // (bypassing it pinned PLD off for the rest of the request even when the
     // generated tail turned echo-heavy).
-    const tick_mode: SpecTickMode = if (Planner.enabled() and slot.planner_force_plain) .regular else specTickMode(
-        slot.enable_mtp,
-        gen.mtp != null,
-        slot.enable_drafter,
-        gen.drafter != null,
-        gen.dflash != null,
-        slot.enable_pld,
-        gen.pld_enabled,
-        gen.dspark_enabled,
-    );
+    const tick_mode: SpecTickMode = if (Planner.enabled() and slot.planner_force_plain) .regular else slotSpecMode(slot, gen);
     if (tick_mode == .dspark) {
         const result = try gen.nextDspark(slot.allocator);
         if (result == null) {
@@ -359,6 +350,17 @@ fn runSingleDecodeTickInner(sch: *Scheduler, slot: *Slot) !void {
 
     if (tick_mode == .dflash) {
         const result = try gen.nextDflash(slot.allocator);
+        if (result == null) {
+            finishSlot(sch, slot, gen.finish_reason);
+            return;
+        }
+        defer slot.allocator.free(result.?.tokens);
+        publishSpeculativeBlock(sch, slot, gen, result.?.tokens);
+        return;
+    }
+
+    if (tick_mode == .solospec) {
+        const result = try gen.nextSoloSpec(slot.allocator);
         if (result == null) {
             finishSlot(sch, slot, gen.finish_reason);
             return;

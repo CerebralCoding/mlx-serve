@@ -44,6 +44,11 @@ pub fn freeMlx(self: *LoadedModel) void {
         self.allocator.destroy(d);
         self.dflash = null;
     }
+    if (self.solospec) |ss| {
+        ss.deinit();
+        self.allocator.destroy(ss);
+        self.solospec = null;
+    }
     if (self.vision_encoder) |v| {
         v.deinit();
         self.allocator.destroy(v);

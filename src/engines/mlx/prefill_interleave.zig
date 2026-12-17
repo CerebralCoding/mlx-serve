@@ -59,7 +59,7 @@ pub fn companyStreak(streak: u8, has_company: bool) u8 {
 /// the block routes to), PLD on CUDA. A dense DFlash slot yields only to a crowd (`crowd` others): below it the
 /// yielded slot ticks plain beside the MTP verify group instead of inside it, which costs everyone a forward.
 pub fn yieldsToCompany(mode: SpecTickMode, cuda: bool, sparse_target: bool, others: usize, crowd: usize, dspark_company: bool) bool {
-    return (mode == .dspark and !dspark_company) or (mode == .dflash and (sparse_target or others >= crowd)) or (mode == .pld and cuda);
+    return (mode == .dspark and !dspark_company) or ((mode == .dflash or mode == .solospec) and (sparse_target or others >= crowd)) or (mode == .pld and cuda);
 }
 
 const Company = struct { others: usize = 0, dspark: bool = false };

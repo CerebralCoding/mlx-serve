@@ -41,6 +41,8 @@ const DrafterModel = drafter_mod.DrafterModel;
 const dflash_mod = @import("../spec/dflash/dflash.zig");
 const lilicorr_mod = @import("../spec/dflash/lilicorr.zig");
 const DflashModel = dflash_mod.DflashModel;
+const solospec_mod = @import("../spec/solospec/solospec.zig");
+const SoloSpecModel = solospec_mod.SoloSpecModel;
 const gdn_decode = @import("../../../sdk/blocks/gdn/decode.zig");
 const KVCache = transformer_mod.KVCache;
 const KVCacheSnapshot = @import("../kv/cache.zig").KVCacheSnapshot;
@@ -226,6 +228,11 @@ pub const Generator = struct {
     // the trunk's capture_layers hiddens, freed in `deinit`.
     dflash: ?*DflashModel = null,
     dflash_ctx: ?dflash_mod.DflashCtx = null,
+    /// SoloSpec self-speculative drafter (non-owning) and per-request Prediction Carry state.
+    solospec: ?*SoloSpecModel = null,
+    solospec_ctx: solospec_mod.SoloSpecCtx = .{},
+    solospec_attempted: u64 = 0,
+    solospec_accepted_tokens: u64 = 0,
     /// Effective block size (assistant config, clamped by --draft-block-size).
     /// Drafts per round = dflash_block_size - 1.
     dflash_block_size: u32 = 0,
@@ -539,6 +546,7 @@ pub const Generator = struct {
     pub const specShouldReenable = @import("../spec/gates.zig").specShouldReenable;
     pub const logQsaArms = @import("../spec/stats_log.zig").logQsaArms;
     pub const logSpecStats = @import("../spec/stats_log.zig").logSpecStats;
+    pub const nextSoloSpec = solospec_mod.nextSoloSpec;
 
     /// Prefill the prompt and prepare for token-by-token generation.
     /// Backwards-compatible — prefer `initWithOptions` for new callers.

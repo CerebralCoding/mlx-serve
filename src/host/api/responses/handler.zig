@@ -867,7 +867,7 @@ fn handleResponsesInner(
     // Drafter (Responses-side parsing). Same disable rules as the chat
     // and Anthropic parse sites.
     const drafter_explicit_in_json: bool = root.get("enable_drafter") != null;
-    var enable_drafter_resp = requestEnableDrafter(root.get("enable_drafter"), lm.drafter != null, lm.dflash != null, config.isMoe(), config.has_hybrid_layers);
+    var enable_drafter_resp = requestEnableDrafter(root.get("enable_drafter"), lm.drafter != null, lm.hasBlockDrafter(), config.isMoe(), config.has_hybrid_layers);
 
     // Adaptive spec-decode gate (Responses path; mirrors chat-completions and
     // Anthropic). Score the full prompt's 3-gram repetition; novel content
@@ -886,7 +886,7 @@ fn handleResponsesInner(
                 enable_pld_resp = false;
             }
             // DFlash exemption — same rule as the other three surfaces.
-            if (enable_drafter_resp and !drafter_explicit_in_json and lm.dflash == null) {
+            if (enable_drafter_resp and !drafter_explicit_in_json and !lm.hasBlockDrafter()) {
                 log.info("  drafter=disabled (ngram-score={d:.3} < gate threshold {d:.3})\n", .{ score, spec_gate_threshold });
                 enable_drafter_resp = false;
             }
@@ -904,7 +904,7 @@ fn handleResponsesInner(
     var result: request_mod.GenerationResult = undefined;
     if (is_stream) {
         // Pick speculative-decoding mode for the streaming Responses path.
-        const stream_mode = pickStreamMode(enable_pld_resp, enable_drafter_resp, enable_mtp_resp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.shapesLogits(), 0, requestHasCompany());
+        const stream_mode = pickStreamMode(enable_pld_resp, enable_drafter_resp, enable_mtp_resp, lm.drafter != null, lm.hasBlockDrafter(), mtpCapable(lm), sampling.shapesLogits(), 0, requestHasCompany());
         if (stream_mode == .pld) log.info("  pld=enabled (streaming responses, draft_len={d}, key_len={d})\n", .{ http_server.serverState().server_config.default_pld_draft_len, http_server.serverState().server_config.default_pld_key_len });
         if (stream_mode == .drafter) log.info("  drafter=enabled (streaming responses, block_size={d})\n", .{lm.drafter_block_size});
         if (stream_mode == .mtp) log.info("  mtp=enabled (streaming responses, depth={d})\n", .{lm.mtp_depth});
@@ -935,6 +935,7 @@ fn handleResponsesInner(
             .enable_drafter = stream_mode == .drafter,
             .drafter = if (stream_mode == .drafter) lm.drafter else null,
             .dflash = if (stream_mode == .drafter) lm.dflash else null,
+            .solospec = if (stream_mode == .drafter) lm.solospec else null,
             .drafter_block_size = lm.drafter_block_size,
             .allow_batch_mtp = allow_batch_mtp,
             .enable_mtp = stream_mode == .mtp,
@@ -1251,7 +1252,7 @@ fn handleResponsesInner(
     } else {
         // Non-streaming Responses: `requestSpecModes` (DFlash > MTP > drafter
         // > PLD) so /v1/responses gets the same speedup as /v1/chat/completions.
-        const spec = requestSpecModes(enable_pld_resp, enable_drafter_resp, enable_mtp_resp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.shapesLogits(), 0, requestHasCompany());
+        const spec = requestSpecModes(enable_pld_resp, enable_drafter_resp, enable_mtp_resp, lm.drafter != null, lm.hasBlockDrafter(), mtpCapable(lm), sampling.shapesLogits(), 0, requestHasCompany());
         const use_mtp = spec.use_mtp or spec.use_mtp_standby;
         const use_drafter = spec.use_drafter;
         const use_pld = spec.use_pld;

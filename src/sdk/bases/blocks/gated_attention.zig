@@ -254,15 +254,17 @@ fn soloRead(c: *Ctx, q: Array, k: Array, v: Array, s: c_int, scale: f32) !Array 
     var out: ?Array = null;
     // A tree's rows read their own ancestors' keys only (the packed kernels read a chain).
     if (c.tree) |t| return try row_exact.attendFixed(c.row_exact, g, q, dv.k, dv.v, scale, s, t.attn) orelse error.SpecTreeUnsupported;
-    if (view.packed_reads and kvq.kvAttnFusedEligible(&dv, s)) {
-        out = try own(g, try kvq.qkvAttnDecodeKernel(g.s, q, &dv, scale, mode, none));
-        if (out != null) kvq.logKvAttnFusedEngaged(&dv, q, s);
-    } else if (view.packed_reads and kvq.kvAttnVerifyEligible(&dv, s)) {
-        out = try own(g, try kvq.qkvAttnVerifyKernel(g.s, q, &dv, scale, mode));
+    if (!c.bidirectional) {
+        if (view.packed_reads and kvq.kvAttnFusedEligible(&dv, s)) {
+            out = try own(g, try kvq.qkvAttnDecodeKernel(g.s, q, &dv, scale, mode, none));
+            if (out != null) kvq.logKvAttnFusedEngaged(&dv, q, s);
+        } else if (view.packed_reads and kvq.kvAttnVerifyEligible(&dv, s)) {
+            out = try own(g, try kvq.qkvAttnVerifyKernel(g.s, q, &dv, scale, mode));
+        }
+        if (out) |o| return o;
+        if (try row_exact.attendFixed(c.row_exact, g, q, dv.k, dv.v, scale, s, null)) |o| return o;
+        if (try row_exact.attend(c.row_exact, g, q, dv.k, dv.v, scale, s)) |o| return o;
     }
-    if (out) |o| return o;
-    if (try row_exact.attendFixed(c.row_exact, g, q, dv.k, dv.v, scale, s, null)) |o| return o;
-    if (try row_exact.attend(c.row_exact, g, q, dv.k, dv.v, scale, s)) |o| return o;
     if (causal) {
         if (try own(g, try attn256.fusedSdpa256Prefill(g.s, q, dv.k, dv.v, scale, 0))) |o| return o;
         if (try own(g, try sdpa.splitCausalSdpa(g.s, q, dv.k, dv.v, scale))) |o| return o;

@@ -498,6 +498,7 @@ pub fn deinit(self: *Scheduler) void {
     self.vision_encoder = null;
     self.drafter = null;
     self.dflash = null;
+    self.solospec = null;
     self.hot_prefix_cache = null;
     self.resident_hot_cache_bytes.store(0, .monotonic);
     if (hot_cache_budget_invalidate) |f| f();

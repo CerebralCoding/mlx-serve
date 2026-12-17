@@ -218,7 +218,7 @@ pub const IN_DIR_SUBDIR = "drafter";
 pub fn resolveInDirDrafter(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) ?[]u8 {
     if (model_dir.len == 0 or !std.fs.path.isAbsolute(model_dir)) return null;
     const own = std.fs.path.join(allocator, &.{ model_dir, IN_DIR_SUBDIR }) catch return null;
-    if (probeIsDflash(io, allocator, own)) return own;
+    if (probeIsDflash(io, allocator, own) or @import("../solospec/config.zig").probeIsSoloSpec(io, allocator, own)) return own;
     allocator.free(own);
     var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{ .iterate = true }) catch return null;
     defer dir.close(io);

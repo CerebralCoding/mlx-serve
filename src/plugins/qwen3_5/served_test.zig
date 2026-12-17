@@ -911,6 +911,221 @@ test "qwen3_5 served: a plain 4-bit pack takes --lora: a zero B keeps every logi
     try testing.expectEqualSlices(f32, real.items, bound.items);
 }
 
+// Bar: a runtime draft adapter (SoloSpec) leaves adapter_id=0 bit-equal to bare tiled trunk, activates LoRA on
+// adapter_id=id, restores cleanly on the next call, and refuses an unknown adapter_id.
+test "qwen3_5 served: runtime draft adapter toggles cleanly via Forward.adapter_id over tiled weights" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var adir = testing.tmpDir(.{});
+    defer adir.cleanup();
+    var buf: [512]u8 = undefined;
+    const adapter_dir = buf[0..try adir.dir.realPath(io, &buf)];
+    defer lora.clearDraftAdapter();
+
+    var targets: std.ArrayList(LoraTarget) = .empty;
+    defer targets.deinit(a);
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(a);
+    try names.ensureTotalCapacity(a, 4096);
+
+    const runOne = struct {
+        fn f(al: std.mem.Allocator, xfm: *Transformer, aid: u64) ![]f32 {
+            try xfm.resetCache();
+            var ctx = xfm.defaultCtx();
+            ctx.adapter_id = aid;
+            const toks = [_]i32{ 3, 7, 11, 13 };
+            const ti = mlx.mlx_array_new_data(&toks, &[_]c_int{ 1, 4 }, 2, .int32);
+            defer _ = mlx.mlx_array_free(ti);
+            const lg = try xfm.forwardWith(&ctx, ti);
+            defer _ = mlx.mlx_array_free(lg);
+            var f32a = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(f32a);
+            try mlx.check(mlx.mlx_astype(&f32a, lg, .float32, xfm.s));
+            try mlx.check(mlx.mlx_array_eval(f32a));
+            const data = mlx.mlx_array_data_float32(f32a) orelse return error.MlxError;
+            return al.dupe(f32, data[0..@intCast(mlx.mlx_array_size(f32a))]);
+        }
+    }.f;
+
+    var bare_tiled: []f32 = undefined;
+    {
+        var p: Pair = undefined;
+        try openPack(&p, false, true, 8, 0x5e08, pack.config(false, true, 8));
+        defer p.close();
+        try loraTargets(@ptrCast(@alignCast(p.xfm.plugin.?.model)), &targets, &names);
+        p.xfm.config.dflash_bound = true;
+        _ = try p.xfm.tileLaneWeights();
+        bare_tiled = try runOne(a, &p.xfm, 0);
+    }
+    defer a.free(bare_tiled);
+
+    try writeAdapter(adapter_dir, targets.items, false, 19);
+
+    var pk = fixture.Pack.init(0x5e08);
+    defer pk.deinit();
+    try pack.writePack(&pk, false, true, 8);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [512]u8 = undefined;
+    const mdir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+    try pk.save(mdir);
+
+    const draft_id: u64 = 0x536f_6c6f_5370_6563;
+    lora.setDraftAdapter(mdir, draft_id, adapter_dir);
+    const json = pack.config(false, true, 8);
+    const b = try a.create(plugin_config.Binding);
+    b.* = .{ .table = &qwen3_5.table };
+    const mem: sdk.fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = json }} };
+    const pd = mem.packDir();
+    try testing.expect(qwen3_5.table.parse(&pd, abi.Str.of(json), .{}, null, false, &b.parsed).isOk());
+    var cfg = try model.parseConfigFromJson(a, json);
+    cfg.plugin = b;
+    defer cfg.deinit(a);
+    var xfm = try driver.load(io, a, &cfg, mdir, fixture.stream());
+    defer xfm.deinit();
+    lora.clearDraftAdapter();
+
+    xfm.config.dflash_bound = true;
+    try testing.expect(xfm.config.rowExactDecode());
+    _ = try xfm.tileLaneWeights();
+
+    const r0 = try runOne(a, &xfm, 0);
+    defer a.free(r0);
+    try testing.expectEqualSlices(f32, bare_tiled, r0);
+
+    const r_ad = try runOne(a, &xfm, draft_id);
+    defer a.free(r_ad);
+    try testing.expect(!std.mem.eql(f32, bare_tiled, r_ad));
+
+    const r0_after = try runOne(a, &xfm, 0);
+    defer a.free(r0_after);
+    try testing.expectEqualSlices(f32, bare_tiled, r0_after);
+
+    try testing.expectError(error.PluginForwardFailed, runOne(a, &xfm, 0xdead));
+}
+
+// Bar: end-to-end SoloSpec two-pass + Prediction Carry over a tiled qwen3_5 pack reproduces
+// serial greedy decode token-for-token (and commits KV/GDN cleanly across multi-round verify).
+test "qwen3_5 served: SoloSpec two-pass with Prediction Carry matches serial greedy token-for-token" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const solospec_mod = @import("../../engines/mlx/spec/solospec/solospec.zig");
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var adir = testing.tmpDir(.{});
+    defer adir.cleanup();
+    var abuf: [512]u8 = undefined;
+    const adapter_dir = abuf[0..try adir.dir.realPath(io, &abuf)];
+    defer lora.clearDraftAdapter();
+
+    var targets: std.ArrayList(LoraTarget) = .empty;
+    defer targets.deinit(a);
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(a);
+    try names.ensureTotalCapacity(a, 4096);
+    {
+        var p: Pair = undefined;
+        try openPack(&p, false, true, 8, 0x5e08, pack.config(false, true, 8));
+        defer p.close();
+        try loraTargets(@ptrCast(@alignCast(p.xfm.plugin.?.model)), &targets, &names);
+    }
+    try writeAdapter(adapter_dir, targets.items, false, 23);
+
+    var pk = fixture.Pack.init(0x5e08);
+    defer pk.deinit();
+    try pack.writePack(&pk, false, true, 8);
+    var mtmp = testing.tmpDir(.{});
+    defer mtmp.cleanup();
+    var mbuf: [512]u8 = undefined;
+    const mdir = mbuf[0..try mtmp.dir.realPath(io, &mbuf)];
+    try pk.save(mdir);
+
+    lora.setDraftAdapter(mdir, solospec_mod.SOLOSPEC_ADAPTER_ID, adapter_dir);
+    const json = pack.config(false, true, 8);
+    const b = try a.create(plugin_config.Binding);
+    b.* = .{ .table = &qwen3_5.table };
+    const mem: sdk.fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = json }} };
+    const pd = mem.packDir();
+    try testing.expect(qwen3_5.table.parse(&pd, abi.Str.of(json), .{}, null, false, &b.parsed).isOk());
+    var cfg = try model.parseConfigFromJson(a, json);
+    cfg.plugin = b;
+    defer cfg.deinit(a);
+    var xfm = try driver.load(io, a, &cfg, mdir, fixture.stream());
+    defer xfm.deinit();
+    lora.clearDraftAdapter();
+
+    var ss = try solospec_mod.loadSoloSpec(io, a, xfm.s, adapter_dir);
+    defer ss.deinit();
+    try ss.bindWithMaskId(&xfm, 0);
+    _ = try xfm.tileLaneWeights();
+
+    const prompt = [_]u32{ 5, 9, 13, 17, 21, 25 };
+    const max_toks: u32 = 14;
+    var tok: Tokenizer = undefined;
+
+    // 1. Reference serial greedy decode on the exact same tiled trunk (adapter_id = 0).
+    try xfm.resetCache();
+    var serial_toks: [max_toks]u32 = undefined;
+    {
+        var gen = try Generator.initWithOptions(io, a, &xfm, &tok, &prompt, max_toks, .{ .temperature = 0.0 }, &.{}, .{});
+        defer gen.deinit(a);
+        for (&serial_toks) |*out| out.* = (try gen.next(a)).?;
+    }
+
+    // 2. SoloSpec two-pass decode (bidirectional LoRA draft + Prediction Carry + tree verify).
+    try xfm.resetCache();
+    var ss_toks: std.ArrayList(u32) = .empty;
+    defer ss_toks.deinit(a);
+    var rounds: u64 = 0;
+    {
+        var gen = try Generator.initWithOptions(io, a, &xfm, &tok, &prompt, max_toks, .{ .temperature = 0.0 }, &.{}, .{
+            .solospec_enabled = true,
+            .solospec = &ss,
+            .drafter_block_size = 6,
+        });
+        defer gen.deinit(a);
+        while (try gen.nextSoloSpec(a)) |res| {
+            defer a.free(res.tokens);
+            try ss_toks.appendSlice(a, res.tokens);
+        }
+        rounds = gen.solospec_attempted;
+    }
+
+    try testing.expect(rounds > 0);
+    try testing.expectEqualSlices(u32, &serial_toks, ss_toks.items);
+
+    // 3. Keyed sampled equivalence (temp=0.8, seed=42): SoloSpec tree verify matches serial keyed draws token-for-token.
+    const sp_sampled: @import("../../engines/mlx/sampling/params.zig").SamplingParams = .{
+        .temperature = 0.8,
+        .top_p = 0.95,
+        .seed = 42,
+    };
+    try xfm.resetCache();
+    var serial_s: [max_toks]u32 = undefined;
+    {
+        var gen = try Generator.initWithOptions(io, a, &xfm, &tok, &prompt, max_toks, sp_sampled, &.{}, .{});
+        defer gen.deinit(a);
+        for (&serial_s) |*out| out.* = (try gen.next(a)).?;
+    }
+    try xfm.resetCache();
+    var ss_s: std.ArrayList(u32) = .empty;
+    defer ss_s.deinit(a);
+    {
+        var gen = try Generator.initWithOptions(io, a, &xfm, &tok, &prompt, max_toks, sp_sampled, &.{}, .{
+            .solospec_enabled = true,
+            .solospec = &ss,
+            .drafter_block_size = 6,
+        });
+        defer gen.deinit(a);
+        while (try gen.nextSoloSpec(a)) |res| {
+            defer a.free(res.tokens);
+            try ss_s.appendSlice(a, res.tokens);
+        }
+    }
+    try testing.expectEqualSlices(u32, &serial_s, ss_s.items);
+}
+
 /// The pack in `quant`'s mode (null = bf16), tape `served-5e08` (no oracle step reads it here), under the launch's
 /// `--lora` = `adapter` when one is given.
 fn openQuant(p: *Pair, quant: ?fixture.Pack.Quant, json: []const u8, adapter: ?[]const u8) !void {

@@ -180,26 +180,7 @@ pub fn dflashTreeRound(
 
     // Commit: the accepted path's KV rows move to consecutive positions,
     // the GDN state is the last kept node's, the conv window its path's.
-    const n_commit: usize = 1 + @as(usize, accepted);
-    var moved = false;
-    for (1..n_commit) |j| {
-        if (path_rows[j] != j) moved = true;
-    }
-    if (moved) try self.ctx.cache.compactRows(anchor_pos, path_rows[1..n_commit], s);
-    try self.ctx.cache.truncate(anchor_pos + n_commit, s);
-    self.ctx.cache.step = kv_step_snap;
-    if (self.ctx.ssm_entries) |entries| {
-        var conv_rows: [3]i32 = undefined;
-        for (0..3) |i| {
-            const dd: i32 = @as(i32, @intCast(accepted)) - 2 + @as(i32, @intCast(i));
-            conv_rows[i] = if (dd < 0) dd + 3 else 3 + @as(i32, @intCast(path_rows[@intCast(dd)]));
-        }
-        var kept: [MAX_W]i32 = undefined;
-        for (path_rows[0..n_commit], kept[0..n_commit]) |r, *k| k.* = @intCast(r);
-        for (entries) |*entry| try transformer_mod.ssmCommitTreePath(entry, kept[0..n_commit], conv_rows, s);
-    }
-    self.ctx.moe_seq_offset.* = anchor_pos + n_commit;
-    if (accepted + 1 < w) self.partial_rounds += 1;
+    const n_commit = try commitTreePath(self, anchor_pos, kv_step_snap, true, path_rows[0..], accepted, w, s);
     if (tracing) {
         self.dflash_trace.add(.accept, ph.read());
         ph.reset();
@@ -250,6 +231,40 @@ pub fn dflashTreeRound(
         self.dflash_gap_watch = io_util.Stopwatch.init(self.timer.io);
     }
     return DrafterStepResult{ .tokens = tokens, .accepted_tokens = accepted };
+}
+
+/// Commit a verified draft tree's accepted path into KV cache and GDN/SSM state, returning `1 + accepted`.
+pub fn commitTreePath(
+    self: *Generator,
+    anchor_pos: usize,
+    kv_step_snap: usize,
+    restore_kv_step: bool,
+    path_rows: []const u32,
+    accepted: u32,
+    w: usize,
+    s: mlx.mlx_stream,
+) !usize {
+    const n_commit: usize = 1 + @as(usize, accepted);
+    var moved = false;
+    for (1..n_commit) |j| {
+        if (path_rows[j] != j) moved = true;
+    }
+    if (moved) try self.ctx.cache.compactRows(anchor_pos, path_rows[1..n_commit], s);
+    try self.ctx.cache.truncate(anchor_pos + n_commit, s);
+    if (restore_kv_step) self.ctx.cache.step = kv_step_snap;
+    if (self.ctx.ssm_entries) |entries| {
+        var conv_rows: [3]i32 = undefined;
+        for (0..3) |i| {
+            const dd: i32 = @as(i32, @intCast(accepted)) - 2 + @as(i32, @intCast(i));
+            conv_rows[i] = if (dd < 0) dd + 3 else 3 + @as(i32, @intCast(path_rows[@intCast(dd)]));
+        }
+        var kept: [DFLASH_TREE_W]i32 = undefined;
+        for (path_rows[0..n_commit], kept[0..n_commit]) |r, *k| k.* = @intCast(r);
+        for (entries) |*entry| try transformer_mod.ssmCommitTreePath(entry, kept[0..n_commit], conv_rows, s);
+    }
+    self.ctx.moe_seq_offset.* = anchor_pos + n_commit;
+    if (accepted + 1 < w) self.partial_rounds += 1;
+    return n_commit;
 }
 
 /// Walk the target's predicted tokens down the verified tree from row 0,

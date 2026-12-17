@@ -1634,8 +1634,12 @@ pub const LaunchAttach = struct {
             return error.LoraModules;
         }
         const single = lv.single.?;
+        return try openPath(single.path, arch, single.scale, act, s);
+    }
+
+    pub fn openPath(path: []const u8, arch: Arch, scale_override: ?f32, act: mlx.mlx_dtype, s: mlx.mlx_stream) !LaunchAttach {
         const io = std.Io.Threaded.global_single_threaded.io();
-        return .{ .ad = try loadPeft(io, std.heap.c_allocator, single.path, arch, single.scale, true), .act = act, .s = s };
+        return .{ .ad = try loadPeft(io, std.heap.c_allocator, path, arch, scale_override, true), .act = act, .s = s };
     }
 
     pub fn deinit(a: *LaunchAttach) void {
@@ -1692,14 +1696,18 @@ pub const LaunchAttach = struct {
     }
 
     pub fn finish(a: *LaunchAttach, model_dir: []const u8) !void {
-        if (a.taken != a.ad.file.entries.len) {
-            log.err("[lora] {s}: {d} of {d} adapter modules name no projection of this pack\n", .{ a.ad.name, a.ad.file.entries.len - a.taken, a.ad.file.entries.len });
-            return error.LoraUnmatched;
-        }
+        try a.verifyAllTaken();
         const meta = try std.heap.c_allocator.alloc(AdapterMeta, 1);
         meta[0] = .{ .alias = "", .name = try std.heap.c_allocator.dupe(u8, a.ad.name), .scale = a.ad.scale, .folded = false, .digest = a.ad.digest };
         publishProps(model_dir, meta);
         log.info("[lora] attached {d} projections/groups ({d} with A rotated into the Hadamard basis, {d} skipped as no-ops), scale {d}, {s}\n", .{ a.n, a.rotated, a.skipped, a.ad.scale, @tagName(a.act) });
+    }
+
+    pub fn verifyAllTaken(a: *const LaunchAttach) !void {
+        if (a.taken != a.ad.file.entries.len) {
+            log.err("[lora] {s}: {d} of {d} adapter modules name no projection of this pack\n", .{ a.ad.name, a.ad.file.entries.len - a.taken, a.ad.file.entries.len });
+            return error.LoraUnmatched;
+        }
     }
 };
 
@@ -1862,12 +1870,20 @@ pub const LaunchView = struct {
     }
 };
 
+/// A runtime-only draft LoRA (SoloSpec), activated only on forwards carrying `Forward.adapter_id == id`.
+pub const DraftAdapter = struct { id: u64, path: []const u8 };
+
 const LaunchState = struct {
     /// The base model dir the launch configures (`--model`); adapters apply to loads of this dir only.
     model_dir: []const u8 = "",
     single: ?LaunchSingle = null,
     modules: [MAX_LORAS]LaunchModule = undefined,
     module_count: usize = 0,
+    draft_model_dir: [std.fs.max_path_bytes]u8 = undefined,
+    draft_model_dir_len: usize = 0,
+    draft_path: [std.fs.max_path_bytes]u8 = undefined,
+    draft_path_len: usize = 0,
+    draft_id: u64 = 0,
 };
 
 pub const launch_shared = @import("../util/shared.zig").Shared(LaunchState, "lora_launch", .{}, @This());
@@ -1876,8 +1892,41 @@ pub const launch_shared = @import("../util/shared.zig").Shared(LaunchState, "lor
 /// process-lifetime; nothing here is freed.
 pub fn setLaunch(model_dir: []const u8, single: ?LaunchSingle, modules: []const LaunchModule) void {
     const st = launch_shared.get();
-    st.* = .{ .model_dir = model_dir, .single = single, .module_count = @min(modules.len, MAX_LORAS) };
+    st.model_dir = model_dir;
+    st.single = single;
+    st.module_count = @min(modules.len, MAX_LORAS);
     @memcpy(st.modules[0..st.module_count], modules[0..st.module_count]);
+}
+
+/// Register a runtime-only draft adapter for the upcoming load of `model_dir`; cleared after load.
+pub fn setDraftAdapter(model_dir: []const u8, id: u64, path: []const u8) void {
+    const st = launch_shared.get();
+    if (id == 0 or model_dir.len == 0 or path.len == 0 or
+        model_dir.len > st.draft_model_dir.len or path.len > st.draft_path.len)
+    {
+        clearDraftAdapter();
+        return;
+    }
+    @memcpy(st.draft_model_dir[0..model_dir.len], model_dir);
+    st.draft_model_dir_len = model_dir.len;
+    @memcpy(st.draft_path[0..path.len], path);
+    st.draft_path_len = path.len;
+    st.draft_id = id;
+}
+
+pub fn clearDraftAdapter() void {
+    const st = launch_shared.get();
+    st.draft_id = 0;
+    st.draft_model_dir_len = 0;
+    st.draft_path_len = 0;
+}
+
+/// The runtime-only draft adapter registered for `model_dir`, null when none applies.
+pub fn draftAdapterFor(model_dir: []const u8) ?DraftAdapter {
+    const st = launch_shared.get();
+    if (st.draft_id == 0 or st.draft_model_dir_len == 0 or st.draft_path_len == 0) return null;
+    if (!dirMatches(st.draft_model_dir[0..st.draft_model_dir_len], model_dir)) return null;
+    return .{ .id = st.draft_id, .path = st.draft_path[0..st.draft_path_len] };
 }
 
 /// What the launch configured for a load of `model_dir` (a plugin's `load`, the engine's cache
@@ -2202,6 +2251,20 @@ test "deltaSum adds every attached adapter's delta — the whole point of stacki
     _ = mlx.mlx_array_eval(one);
     const od = mlx.mlx_array_data_float32(one) orelse return error.NoData;
     try testing.expectApproxEqAbs(@as(f32, 110), od[0], 1e-4);
+}
+
+test "draftAdapterFor stores and clears a per-model runtime draft adapter without touching --lora" {
+    clearDraftAdapter();
+    defer clearDraftAdapter();
+    try testing.expect(draftAdapterFor("/models/qwen") == null);
+    setDraftAdapter("/models/qwen", 0x1234, "/adapters/solospec");
+    const got = draftAdapterFor("/models/qwen").?;
+    try testing.expectEqual(@as(u64, 0x1234), got.id);
+    try testing.expectEqualStrings("/adapters/solospec", got.path);
+    try testing.expect(draftAdapterFor("/models/other") == null);
+    try testing.expect(!launchFor("/models/qwen").any());
+    clearDraftAdapter();
+    try testing.expect(draftAdapterFor("/models/qwen") == null);
 }
 
 test "addTo equals y + deltaSum in y's dtype, for one adapter and a stack" {

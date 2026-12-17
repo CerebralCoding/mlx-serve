@@ -99,3 +99,63 @@ pub fn attendFixed(lane: Lane, g: *Graph, q: Array, k: Array, v: Array, scale: f
     _ = mlx.mlx_array_free(out);
     return null;
 }
+
+// ── tests ──
+
+test "row_exact.linear applies LoRA delta on top of tiled lane_qmm" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable() or !naxAvailable()) return error.SkipZigTest;
+    const std = @import("std");
+    const testing = std.testing;
+    const lora_stack = @import("../../weights/lora.zig");
+    const s = mlx.gpuStream();
+    var g = Graph.init(testing.allocator, s);
+    defer g.deinit();
+
+    const in_dim: usize = 128;
+    const out_dim: usize = 64;
+    const rank: usize = 4;
+    const rows: usize = 4;
+    var prng = std.Random.DefaultPrng.init(42);
+    const wbuf = try testing.allocator.alloc(f32, out_dim * in_dim);
+    defer testing.allocator.free(wbuf);
+    for (wbuf) |*v| v.* = prng.random().floatNorm(f32) * 0.05;
+    const dense = try g.astype(try g.adopt(mlx.mlx_array_new_data(wbuf.ptr, &[_]c_int{ out_dim, in_dim }, 2, .float32)), .bfloat16);
+    var q = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(q);
+    try mlx.check(mlx.mlx_quantize(&q, dense, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", .{ .ctx = null }, s));
+    var parts: [3]Array = undefined;
+    for (&parts, 0..) |*p, i| {
+        var t = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(&t, q, i));
+        p.* = try g.adopt(t);
+    }
+
+    var l: Linear = .{ .w = parts[0], .s = parts[1], .b = parts[2], .bits = 4, .group_size = 64 };
+    const xbuf = try testing.allocator.alloc(f32, rows * in_dim);
+    defer testing.allocator.free(xbuf);
+    for (xbuf) |*v| v.* = prng.random().floatNorm(f32) * 0.2;
+    const x = try g.astype(try g.adopt(mlx.mlx_array_new_data(xbuf.ptr, &[_]c_int{ 1, rows, in_dim }, 3, .float32)), .bfloat16);
+
+    const abuf = try testing.allocator.alloc(f32, in_dim * rank);
+    defer testing.allocator.free(abuf);
+    for (abuf) |*v| v.* = prng.random().floatNorm(f32) * 0.1;
+    const bbuf = try testing.allocator.alloc(f32, rank * out_dim);
+    defer testing.allocator.free(bbuf);
+    for (bbuf) |*v| v.* = prng.random().floatNorm(f32) * 0.1;
+    const at = try g.astype(try g.adopt(mlx.mlx_array_new_data(abuf.ptr, &[_]c_int{ in_dim, rank }, 2, .float32)), .bfloat16);
+    const bt = try g.astype(try g.adopt(mlx.mlx_array_new_data(bbuf.ptr, &[_]c_int{ rank, out_dim }, 2, .float32)), .bfloat16);
+    const ref: lora_stack.Ref = .{ .at = at, .bt = bt, .scale = 2.0 };
+
+    // Tile weight in place as tileLanes does; bare base output is reference.
+    const owner: usize = 0x5010_59ec;
+    defer lane_qmm.release(owner);
+    _ = try lane_qmm.tileInPlace(owner, l.w, l.s, l.b, l.bits, l.group_size, &.{}, s);
+    const base_y = try linear(.mma, &g, &l, x);
+    const want = try g.adopt(try lora_stack.addTo(base_y, x, &.{ref}, s));
+
+    // Attach runtime LoRA on the tiled weight: must still read via lane_qmm + delta.
+    l.lora_refs[0] = ref;
+    l.lora_count = 1;
+    const got = try linear(.mma, &g, &l, x);
+    try ops.expectBitEqual(want, got);
+}

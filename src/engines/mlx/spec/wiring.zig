@@ -19,6 +19,7 @@ pub const SpecInitWiring = struct {
     use_mtp: bool,
     use_drafter: bool,
     use_dflash: bool,
+    use_solospec: bool = false,
     use_pld: bool,
     /// The request's spec INTENT, forwarded to the Generator chokepoint for a
     /// module-owned arch that has its OWN draft mode (dsv4 → DSpark). Rides
@@ -49,13 +50,33 @@ pub fn specInitWiring(
     has_dflash: bool,
     enable_pld: bool,
 ) SpecInitWiring {
+    return specInitWiringWithSoloSpec(
+        owns_module_state,
+        module_spec_rollback,
+        has_native_draft,
+        enable_mtp,
+        has_mtp,
+        enable_drafter,
+        has_drafter,
+        has_dflash,
+        false,
+        enable_pld,
+    );
+}
+
+pub fn specInitWiringWithSoloSpec(
+    owns_module_state: bool,
+    module_spec_rollback: bool,
+    has_native_draft: bool,
+    enable_mtp: bool,
+    has_mtp: bool,
+    enable_drafter: bool,
+    has_drafter: bool,
+    has_dflash: bool,
+    has_solospec: bool,
+    enable_pld: bool,
+) SpecInitWiring {
     if (owns_module_state) {
-        // A module-owned arch that CAN rewind its state serves the same modes
-        // as a shell-cached one: DFlash, then its MTP head, then PLD. PLD's
-        // re-forward of the accepted prefix is the module's own restore (the
-        // verify's provisional rows are what `spec_verify` marks). The classic
-        // drafter stays off: it needs a bound sidecar (DflashModel.bind refuses
-        // these archs anyway).
         const use_dflash_mod = module_spec_rollback and enable_drafter and has_dflash;
         const use_mtp = !use_dflash_mod and module_spec_rollback and enable_mtp and has_mtp;
         const native_intent = has_native_draft and enable_mtp;
@@ -63,26 +84,22 @@ pub fn specInitWiring(
             .use_mtp = use_mtp,
             .use_drafter = false,
             .use_dflash = use_dflash_mod,
+            .use_solospec = false,
             .use_pld = module_spec_rollback and enable_pld and !use_mtp and !use_dflash_mod and !native_intent,
             .native_intent = native_intent,
         };
     }
-    // A plugin's own block drafter over the shell's caches verifies and commits by itself: no shell mode beside it.
-    if (has_native_draft) return .{ .use_mtp = false, .use_drafter = false, .use_dflash = false, .use_pld = false, .native_intent = enable_mtp };
-    // enable_drafter is the request-level "assistant sidecar" switch for BOTH
-    // sidecar kinds; the loader guarantees at most one of drafter/dflash is
-    // loaded per model. Priority: dflash > MTP > gemma drafter > PLD — a
-    // loaded DFlash sidecar is an explicit choice (`--drafter` or the pack's
-    // own `drafter/`) while the MTP head ships with the checkpoint;
-    // `--no-drafter` (or `enable_drafter:false`) hands the round back to MTP.
-    const use_dflash = enable_drafter and has_dflash;
-    const use_mtp = !use_dflash and enable_mtp and has_mtp;
-    const use_drafter = !use_mtp and !use_dflash and enable_drafter and has_drafter;
+    if (has_native_draft) return .{ .use_mtp = false, .use_drafter = false, .use_dflash = false, .use_solospec = false, .use_pld = false, .native_intent = enable_mtp };
+    const use_solospec = enable_drafter and has_solospec;
+    const use_dflash = !use_solospec and enable_drafter and has_dflash;
+    const use_mtp = !use_solospec and !use_dflash and enable_mtp and has_mtp;
+    const use_drafter = !use_solospec and !use_mtp and !use_dflash and enable_drafter and has_drafter;
     return .{
         .use_mtp = use_mtp,
         .use_drafter = use_drafter,
         .use_dflash = use_dflash,
-        .use_pld = !use_mtp and !use_dflash and !use_drafter and enable_pld,
+        .use_solospec = use_solospec,
+        .use_pld = !use_solospec and !use_mtp and !use_dflash and !use_drafter and enable_pld,
         .native_intent = false,
     };
 }
@@ -106,7 +123,7 @@ pub fn assistantSidecarEnabledForRequest(
 }
 
 /// Which spec mode a decode tick drives for a slot.
-pub const SpecTickMode = enum { dspark, mtp, dflash, drafter, pld, regular };
+pub const SpecTickMode = enum { dspark, mtp, dflash, solospec, drafter, pld, regular };
 
 /// Pure decode-tick dispatch decision. The slot flags carry the REQUEST's
 /// wish; the generator-side values carry what `Generator.initWithOptions`
@@ -121,6 +138,26 @@ pub const SpecTickMode = enum { dspark, mtp, dflash, drafter, pld, regular };
 /// the "model's native head" semantics: defaulted ON server-side for a
 /// stage-bearing dsv4, never n-gram prompt-gated, `enable_mtp:false` opts
 /// out. The chokepoint only arms it after zeroing every other spec.
+pub fn specTickModeWithSoloSpec(
+    slot_enable_mtp: bool,
+    gen_has_mtp: bool,
+    slot_enable_drafter: bool,
+    gen_has_drafter: bool,
+    gen_has_dflash: bool,
+    gen_has_solospec: bool,
+    slot_enable_pld: bool,
+    gen_pld_enabled: bool,
+    gen_dspark_enabled: bool,
+) SpecTickMode {
+    if (gen_dspark_enabled and slot_enable_mtp) return .dspark;
+    if (slot_enable_drafter and gen_has_solospec) return .solospec;
+    if (slot_enable_drafter and gen_has_dflash) return .dflash;
+    if (slot_enable_mtp and gen_has_mtp) return .mtp;
+    if (slot_enable_drafter and gen_has_drafter) return .drafter;
+    if (slot_enable_pld and gen_pld_enabled) return .pld;
+    return .regular;
+}
+
 pub fn specTickMode(
     slot_enable_mtp: bool,
     gen_has_mtp: bool,
@@ -131,22 +168,18 @@ pub fn specTickMode(
     gen_pld_enabled: bool,
     gen_dspark_enabled: bool,
 ) SpecTickMode {
-    if (gen_dspark_enabled and slot_enable_mtp) return .dspark;
-    if (slot_enable_drafter and gen_has_dflash) return .dflash;
-    if (slot_enable_mtp and gen_has_mtp) return .mtp;
-    if (slot_enable_drafter and gen_has_drafter) return .drafter;
-    if (slot_enable_pld and gen_pld_enabled) return .pld;
-    return .regular;
+    return specTickModeWithSoloSpec(slot_enable_mtp, gen_has_mtp, slot_enable_drafter, gen_has_drafter, gen_has_dflash, false, slot_enable_pld, gen_pld_enabled, gen_dspark_enabled);
 }
 
 /// `specTickMode` for a slot and its generator.
 pub fn slotSpecMode(slot: *const Slot, gen: *const Generator) SpecTickMode {
-    return specTickMode(
+    return specTickModeWithSoloSpec(
         slot.enable_mtp,
         gen.mtp != null,
         slot.enable_drafter,
         gen.drafter != null,
         gen.dflash != null,
+        gen.solospec != null,
         slot.enable_pld,
         gen.pld_enabled,
         gen.dspark_enabled,
@@ -438,4 +471,12 @@ test "specTickMode: every spec arm requires the GENERATOR's armed state, not the
     try testing.expectEqual(SpecTickMode.mtp, specTickMode(true, true, false, false, true, false, false, false));
     try testing.expectEqual(SpecTickMode.dspark, specTickMode(true, true, true, false, true, false, false, true));
     try testing.expectEqual(SpecTickMode.regular, specTickMode(false, false, false, false, true, false, false, false));
+
+    // SoloSpec: requires both enable_drafter and gen.solospec; outranks MTP/PLD; loses to DSpark.
+    try testing.expectEqual(SpecTickMode.solospec, specTickModeWithSoloSpec(true, true, true, false, false, true, true, true, false));
+    try testing.expectEqual(SpecTickMode.mtp, specTickModeWithSoloSpec(true, true, false, false, false, true, true, true, false));
+    try testing.expectEqual(SpecTickMode.regular, specTickModeWithSoloSpec(false, false, false, false, false, true, false, false, false));
+    try testing.expectEqual(SpecTickMode.dspark, specTickModeWithSoloSpec(true, false, true, false, false, true, false, false, true));
+    const sw = specInitWiringWithSoloSpec(false, false, false, true, true, true, false, false, true, true);
+    try testing.expect(sw.use_solospec and !sw.use_mtp and !sw.use_dflash and !sw.use_drafter and !sw.use_pld);
 }

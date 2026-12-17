@@ -9,6 +9,8 @@ const SSMCheckpoint = transformer_mod.SSMCheckpoint;
 const DrafterModel = drafter_mod.DrafterModel;
 const dflash_mod = @import("../spec/dflash/dflash.zig");
 const DflashModel = dflash_mod.DflashModel;
+const solospec_mod = @import("../spec/solospec/solospec.zig");
+const SoloSpecModel = solospec_mod.SoloSpecModel;
 const testing = std.testing;
 const AdaptiveWidthState = @import("prefill_chunk.zig").AdaptiveWidthState;
 const DFLASH_GATE_MIN_ACCEPTED_PER_ROUND = @import("../spec/gates.zig").DFLASH_GATE_MIN_ACCEPTED_PER_ROUND;
@@ -98,6 +100,10 @@ pub const InitOptions = struct {
     dflash_enabled: bool = false,
     /// Non-owning pointer to the loaded DFlash assistant.
     dflash: ?*DflashModel = null,
+    /// Enable SoloSpec self-speculative LoRA + LiteTree drafting.
+    solospec_enabled: bool = false,
+    /// Non-owning pointer to the loaded SoloSpec drafter.
+    solospec: ?*SoloSpecModel = null,
     /// Effective DFlash block size (loader-resolved: assistant config
     /// clamped by --draft-block-size). 0 → the assistant config's value.
     dflash_block_size: u32 = 0,

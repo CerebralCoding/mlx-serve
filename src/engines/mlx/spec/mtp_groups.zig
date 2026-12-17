@@ -31,7 +31,7 @@ const runSingleDecodeTick = @import("../decode.zig").runSingleDecodeTick;
 const finishSlot = @import("../finish.zig").finishSlot;
 const Scheduler = @import("../scheduler.zig").Scheduler;
 const Slot = @import("../slot.zig").Slot;
-const specTickMode = @import("wiring.zig").specTickMode;
+const slotSpecMode = @import("wiring.zig").slotSpecMode;
 const publishSpeculativeBlock = @import("wiring.zig").publishSpeculativeBlock;
 const loopGuardTick = @import("../loop_stop.zig").loopGuardTick;
 
@@ -62,7 +62,7 @@ pub fn slotMtpGroupable(slot: *const Slot) bool {
     const t = slot.model.transformer orelse return false;
     if (!t.supportsBatchedGdnDecode()) return false;
     if (gen.ctx.ssm_entries == null and t.hasRecurrentLayers()) return false;
-    return specTickMode(slot.enable_mtp, true, slot.enable_drafter, gen.drafter != null, gen.dflash != null, slot.enable_pld, gen.pld_enabled, gen.dspark_enabled) == .mtp;
+    return slotSpecMode(slot, gen) == .mtp;
 }
 
 pub const Planner = @import("mtp_group_planner.zig");

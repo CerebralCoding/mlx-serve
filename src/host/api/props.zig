@@ -266,7 +266,7 @@ pub fn mlxPropsSettingsWithProfile(lm: *LoadedModel, gen: generation_settings.Pr
     out.mtp_greedy_tail = mp.mtp_greedy_tail;
     out.mtp_depth = lm.mtp_depth;
     out.mtp_adaptive = true;
-    out.drafter = if (lm.dflash != null) "dflash" else if (lm.drafter != null) "assistant" else "none";
+    out.drafter = if (lm.solospec != null) "solospec" else if (lm.dflash != null) "dflash" else if (lm.drafter != null) "assistant" else "none";
     out.sampling_defaults = resolveSamplingDefaults(gen, config);
     return out;
 }

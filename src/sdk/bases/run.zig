@@ -246,7 +246,8 @@ fn run(comptime Base: type, m: *Model(Base), f: *const abi.Forward, out: *abi.Fo
     const bidirectional = f.size >= @offsetOf(abi.Forward, "bidirectional") + @sizeOf(bool) and f.bidirectional;
     if (bidirectional) {
         if (!(@hasDecl(Base, "serves_bidirectional") and Base.serves_bidirectional)) return error.BidirectionalUnsupported;
-        if (slots != 1 or f.positions.slice()[0] != 0 or f.mode == .verify or f.row_exact) return error.BidirectionalNeedsWholePrompt;
+        const bidir_block = f.mode == .verify and f.tree.table.ctx == null;
+        if (slots != 1 or (!bidir_block and (f.positions.slice()[0] != 0 or f.row_exact))) return error.BidirectionalNeedsWholePrompt;
     }
     var g = Graph.init(m.a, m.s);
     defer g.deinit();
@@ -271,7 +272,7 @@ fn run(comptime Base: type, m: *Model(Base), f: *const abi.Forward, out: *abi.Fo
         .eval_every = if (f.rows > 1) f.eval_every else 0,
         // Verify rows roll back on a partial accept; a batched decode step (one row) never does.
         .head_tail = @hasDecl(Base, "prompt_last_row") and Base.prompt_last_row,
-        .capture_spec = f.mode == .verify or (f.mode == .batched_rows and f.rows > 1),
+        .capture_spec = (f.mode == .verify and !bidirectional) or (f.mode == .batched_rows and f.rows > 1),
         .mrope = if (f.mrope.ctx != null) .{ try mropeHalf(&g, .{ .ctx = f.mrope.ctx }, 0), try mropeHalf(&g, .{ .ctx = f.mrope.ctx }, 1) } else null,
         .media = .{ .ctx = f.media.ctx },
         .mask = if (f.key_mask.ctx != null) try g.reshape(.{ .ctx = f.key_mask.ctx }, &.{ @intCast(slots), 1, 1, @intCast(f.rows) }) else .{},

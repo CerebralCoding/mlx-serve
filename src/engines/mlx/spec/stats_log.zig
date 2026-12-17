@@ -132,6 +132,24 @@ pub fn logSpecStats(self: *const Generator) void {
         });
         if (self.dflash == null or self.dflash_attempted + self.dflash_plain == 0) return;
     }
+    if (self.solospec != null and self.solospec_attempted > 0) {
+        const avg_per_round: f64 = @as(f64, @floatFromInt(self.solospec_accepted_tokens)) /
+            @as(f64, @floatFromInt(self.solospec_attempted));
+        const al: f64 = 1.0 + avg_per_round;
+        log.info(
+            "  [spec-stats] mode=solospec attempts={d} accepts={d} avg_per_round={d:.2} accept_len={d:.2} block_size={d} litetree={} partial_rounds={d}\n",
+            .{
+                self.solospec_attempted,
+                self.solospec_accepted_tokens,
+                avg_per_round,
+                al,
+                self.drafter_block_size,
+                self.solospec.?.litetree != null,
+                self.partial_rounds,
+            },
+        );
+        return;
+    }
     if (self.dflash != null and self.dflash_attempted + self.dflash_plain > 0) {
         const avg_per_round: f64 = @as(f64, @floatFromInt(self.dflash_accepted_tokens)) /
             @as(f64, @floatFromInt(@max(self.dflash_attempted, 1)));

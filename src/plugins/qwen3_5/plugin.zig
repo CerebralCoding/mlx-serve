@@ -108,6 +108,13 @@ pub fn bill(_: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(
     out.* = .{};
 }
 
+/// Runtime-only LoRA adapter (e.g. SoloSpec), applied only when `Forward.adapter_id == id`.
+const RuntimeAdapter = struct {
+    id: u64 = 0,
+    slots: []Slot = &.{},
+    const Slot = struct { lin: *Linear, ref: lora.Ref };
+};
+
 /// A loaded model: one of the two bases, the per-model constants, and every handle it holds.
 pub const Loaded = struct {
     caps: abi.Caps,
@@ -121,6 +128,7 @@ pub const Loaded = struct {
         prism: struct { base: bases.Model(Prism), layers: []Prism.Layer },
     } = .none,
     owned: ld.Owned = .{},
+    runtime_adapter: RuntimeAdapter = .{},
     /// A Prism pack's rotations: every sign vector, pooled, and the memo one forward's projections share.
     rht: ?*rht.Registry = null,
     /// The MTP head (`SpecHooks.head`), loaded on the engine's request.
@@ -148,6 +156,7 @@ pub const Loaded = struct {
         gpa.free(m.routes);
         m.angles.deinit();
         gdn.freeConsts(&m.geo);
+        if (m.runtime_adapter.slots.len > 0) gpa.free(m.runtime_adapter.slots);
         m.owned.deinit();
         if (m.rht) |reg| {
             reg.deinit();
@@ -251,6 +260,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         d.base.weights = try trunk(Prism, m, &r, c, d.layers);
         try bindRotations(m.rht.?, &d.base.weights, d.layers, r.neg_scale, s);
         if (lora.launchFor(ctx.model_dir.slice()).any()) try attachLora(Prism, m, d.layers, ctx.model_dir.slice(), act, s);
+        if (lora.draftAdapterFor(ctx.model_dir.slice())) |da| try attachRuntimeLora(Prism, m, d.layers, da, act, s);
     } else {
         m.body = .{ .dense = .{ .base = .{ .weights = undefined, .shared = shared, .a = gpa, .s = s, .placeholders = ctx.parsed.placeholder_ids }, .layers = try gpa.alloc(Dense.Layer, c.num_hidden_layers) } };
         const d = &m.body.dense;
@@ -264,6 +274,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         if (adapted) try attachLora(Dense, m, d.layers, ctx.model_dir.slice(), act, s);
         // An adapted trunk takes no row lane: its deltas are not row-exact, and the lane tiles weights in place.
         d.base.row_exact = if (adapted) .off else rowLane(d.layers, &d.base.weights.head);
+        if (lora.draftAdapterFor(ctx.model_dir.slice())) |da| try attachRuntimeLora(Dense, m, d.layers, da, act, s);
     }
     return m;
 }
@@ -274,48 +285,120 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
 fn attachLora(comptime Base: type, m: *Loaded, layers: []Base.Layer, model_dir: []const u8, act: mlx.mlx_dtype, s: mlx.mlx_stream) !void {
     var at = (try lora.LaunchAttach.open(model_dir, .qwen3_5, act, s)) orelse return;
     defer at.deinit();
+    try bindLoraLayers(Base, m, layers, &at, null, s);
+    try at.finish(model_dir);
+}
+
+/// A runtime-only draft adapter (`Forward.adapter_id == da.id`), stored in `m.runtime_adapter` without altering base
+/// `Linear.lora_count` during unadapted forwards.
+fn attachRuntimeLora(comptime Base: type, m: *Loaded, layers: []Base.Layer, da: lora.DraftAdapter, act: mlx.mlx_dtype, s: mlx.mlx_stream) !void {
+    var at = try lora.LaunchAttach.openPath(da.path, .qwen3_5, null, act, s);
+    defer at.deinit();
+    var slots: std.ArrayList(RuntimeAdapter.Slot) = .empty;
+    errdefer slots.deinit(gpa);
+    try bindLoraLayers(Base, m, layers, &at, &slots, s);
+    try at.verifyAllTaken();
+    m.runtime_adapter = .{ .id = da.id, .slots = try slots.toOwnedSlice(gpa) };
+    log.info("[solospec] attached runtime draft LoRA: {d} projections, scale {d}, {s}\n", .{ m.runtime_adapter.slots.len, at.ad.scale, @tagName(act) });
+}
+
+fn bindLoraLayers(
+    comptime Base: type,
+    m: *Loaded,
+    layers: []Base.Layer,
+    at: *lora.LaunchAttach,
+    runtime: ?*std.ArrayList(RuntimeAdapter.Slot),
+    s: mlx.mlx_stream,
+) !void {
     const block: c_int = if (m.rht) |reg| reg.block else 0;
     const o = &m.owned;
+    const Helper = struct {
+        fn put(at_: *lora.LaunchAttach, own: *ld.Owned, rt: ?*std.ArrayList(RuntimeAdapter.Slot), l: *Linear, r: lora.Ref) !void {
+            if (rt) |list| {
+                if (l.lora_count >= lora.MAX_LORAS) {
+                    _ = mlx.mlx_array_free(r.at);
+                    _ = mlx.mlx_array_free(r.bt);
+                    return error.TooManyLoras;
+                }
+                own.own(r.at) catch |e| {
+                    _ = mlx.mlx_array_free(r.at);
+                    _ = mlx.mlx_array_free(r.bt);
+                    return e;
+                };
+                own.own(r.bt) catch |e| {
+                    _ = mlx.mlx_array_free(r.bt);
+                    return e;
+                };
+                try list.append(gpa, .{ .lin = l, .ref = r });
+                at_.n += 1;
+            } else {
+                try at_.set(own, l, r);
+            }
+        }
+        fn bind(at_: *lora.LaunchAttach, own: *ld.Owned, rt: ?*std.ArrayList(RuntimeAdapter.Slot), i: usize, name: []const u8, l: *Linear, blk: c_int) !?lora.Ref {
+            if (l.w.ctx == null) return null;
+            const in, const out = try lora.projDims(l);
+            const signs: ?mlx.mlx_array = if (l.rotatesInput()) l.signs else null;
+            const r = (try at_.ref(i, name, in, out, signs, blk)) orelse return null;
+            try put(at_, own, rt, l, r);
+            return r;
+        }
+        fn refPtr(opt: *const ?lora.Ref) ?*const lora.Ref {
+            return if (opt.*) |*r| r else null;
+        }
+    };
     for (layers, 0..) |*L, i| {
         switch (L.mixer) {
             .first => |*g| {
                 if (g.combined) return error.LoraUnsupportedLayout;
                 if (g.qkv.w.ctx == null) return error.LoraUnsupportedLayout; // q/k/v at separate widths
-                try at.one(o, i, "linear_attn.in_proj_qkv", &g.qkv, block);
-                try at.one(o, i, "linear_attn.in_proj_z", &g.z, block);
-                try at.one(o, i, "linear_attn.in_proj_a", &g.a, block);
-                try at.one(o, i, "linear_attn.in_proj_b", &g.b, block);
-                try at.one(o, i, "linear_attn.out_proj", &g.out, block);
+                const r_qkv = try Helper.bind(at, o, runtime, i, "linear_attn.in_proj_qkv", &g.qkv, block);
+                const r_z = try Helper.bind(at, o, runtime, i, "linear_attn.in_proj_z", &g.z, block);
+                const r_a = try Helper.bind(at, o, runtime, i, "linear_attn.in_proj_a", &g.a, block);
+                const r_b = try Helper.bind(at, o, runtime, i, "linear_attn.in_proj_b", &g.b, block);
+                _ = try Helper.bind(at, o, runtime, i, "linear_attn.out_proj", &g.out, block);
+                if (g.in.built()) {
+                    if (try lora.joinRefs(&.{ Helper.refPtr(&r_qkv), Helper.refPtr(&r_z), Helper.refPtr(&r_a), Helper.refPtr(&r_b) }, &g.in.widths, s)) |j|
+                        try Helper.put(at, o, runtime, &g.in.lin, j);
+                }
             },
             .second => |*a| {
-                try at.one(o, i, "self_attn.q_proj", &a.q.lin, block);
-                try at.one(o, i, "self_attn.k_proj", &a.k.lin, block);
-                try at.one(o, i, "self_attn.v_proj", &a.v.lin, block);
-                try at.one(o, i, "self_attn.o_proj", &a.o.lin, block);
-            },
-        }
-        try at.one(o, i, "mlp.gate_proj", &L.mlp.gate, block);
-        try at.one(o, i, "mlp.up_proj", &L.mlp.up, block);
-        try at.one(o, i, "mlp.down_proj", &L.mlp.down, block);
-        const ref = lora.refOf;
-        switch (L.mixer) {
-            .first => |*g| if (g.in.built()) {
-                if (try lora.joinRefs(&.{ ref(&g.qkv), ref(&g.z), ref(&g.a), ref(&g.b) }, &g.in.widths, s)) |j| try at.set(o, &g.in.lin, j);
-            },
-            .second => |*a| {
-                if (a.qkv.built()) if (try lora.joinRefs(&.{ ref(&a.q.lin), ref(&a.k.lin), ref(&a.v.lin) }, a.qkv.widths[0..3], s)) |j| try at.set(o, &a.qkv.lin, j);
+                const r_q = try Helper.bind(at, o, runtime, i, "self_attn.q_proj", &a.q.lin, block);
+                const r_k = try Helper.bind(at, o, runtime, i, "self_attn.k_proj", &a.k.lin, block);
+                const r_v = try Helper.bind(at, o, runtime, i, "self_attn.v_proj", &a.v.lin, block);
+                const r_o = try Helper.bind(at, o, runtime, i, "self_attn.o_proj", &a.o.lin, block);
+                if (a.qkv.built()) {
+                    if (try lora.joinRefs(&.{ Helper.refPtr(&r_q), Helper.refPtr(&r_k), Helper.refPtr(&r_v) }, a.qkv.widths[0..3], s)) |j|
+                        try Helper.put(at, o, runtime, &a.qkv.lin, j);
+                }
                 // The decode side copy is the same projection requantized: it carries the same adapter.
-                for ([_]*@TypeOf(a.q){ &a.q, &a.k, &a.v, &a.o }) |p| if (p.dq.w.ctx != null) {
-                    p.dq.lora_refs = p.lin.lora_refs;
-                    p.dq.lora_count = p.lin.lora_count;
+                const parts = [_]struct { p: *@TypeOf(a.q), r: ?lora.Ref }{
+                    .{ .p = &a.q, .r = r_q },
+                    .{ .p = &a.k, .r = r_k },
+                    .{ .p = &a.v, .r = r_v },
+                    .{ .p = &a.o, .r = r_o },
+                };
+                for (parts) |it| if (it.p.dq.w.ctx != null) {
+                    if (runtime) |list| {
+                        if (it.r) |r| {
+                            if (it.p.dq.lora_count >= lora.MAX_LORAS) return error.TooManyLoras;
+                            try list.append(gpa, .{ .lin = &it.p.dq, .ref = r });
+                        }
+                    } else {
+                        it.p.dq.lora_refs = it.p.lin.lora_refs;
+                        it.p.dq.lora_count = it.p.lin.lora_count;
+                    }
                 };
             },
         }
+        const r_gate = try Helper.bind(at, o, runtime, i, "mlp.gate_proj", &L.mlp.gate, block);
+        const r_up = try Helper.bind(at, o, runtime, i, "mlp.up_proj", &L.mlp.up, block);
+        _ = try Helper.bind(at, o, runtime, i, "mlp.down_proj", &L.mlp.down, block);
         if (L.mlp.gu.built()) {
-            if (try lora.joinRefs(&.{ ref(&L.mlp.gate), ref(&L.mlp.up) }, L.mlp.gu.widths[0..2], s)) |j| try at.set(o, &L.mlp.gu.lin, j);
+            if (try lora.joinRefs(&.{ Helper.refPtr(&r_gate), Helper.refPtr(&r_up) }, L.mlp.gu.widths[0..2], s)) |j|
+                try Helper.put(at, o, runtime, &L.mlp.gu.lin, j);
         }
     }
-    try at.finish(model_dir);
 }
 
 fn denseMlp(m: *Loaded, r: *ld.Reader, c: *const config.Config, i: usize) !b.mlp.GatedMlp.Weights {
@@ -739,6 +822,21 @@ pub fn unload(mp: *anyopaque) callconv(.c) void {
 pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m: *Loaded = @ptrCast(@alignCast(mp));
     if (!abi.declaresMode(m.caps, f.mode)) return Verdict.refuse(.unsupported, "forward mode not declared");
+    const adapter_id = if (f.size >= @offsetOf(abi.Forward, "adapter_id") + @sizeOf(u64)) f.adapter_id else 0;
+    const active_rt = adapter_id != 0 and m.runtime_adapter.id == adapter_id;
+    if (adapter_id != 0 and !active_rt) return Verdict.refuse(.unsupported, "qwen3_5: unknown adapter_id");
+    if (active_rt) {
+        for (m.runtime_adapter.slots) |sl| {
+            sl.lin.lora_refs[sl.lin.lora_count] = sl.ref;
+            sl.lin.lora_count += 1;
+        }
+    }
+    defer if (active_rt) {
+        for (m.runtime_adapter.slots) |sl| {
+            sl.lin.lora_count -= 1;
+            sl.lin.lora_refs[sl.lin.lora_count] = lora.no_ref;
+        }
+    };
     // The memo pins the last input and its rotation; nothing past this forward reads it.
     defer if (m.rht) |reg| reg.dropMemo();
     return switch (m.body) {

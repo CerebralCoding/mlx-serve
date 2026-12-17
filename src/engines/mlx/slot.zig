@@ -20,6 +20,8 @@ const SamplingParams = generate_mod.SamplingParams;
 const DrafterModel = drafter_mod.DrafterModel;
 const dflash_mod = @import("spec/dflash/dflash.zig");
 const DflashModel = dflash_mod.DflashModel;
+const solospec_mod = @import("spec/solospec/solospec.zig");
+const SoloSpecModel = solospec_mod.SoloSpecModel;
 
 const SubmitParams = @import("scheduler/params.zig").SubmitParams;
 const assistantSidecarEnabledForRequest = @import("spec/wiring.zig").assistantSidecarEnabledForRequest;
@@ -116,6 +118,7 @@ pub const Slot = struct {
     enable_drafter: bool,
     drafter: ?*DrafterModel,
     dflash: ?*DflashModel,
+    solospec: ?*SoloSpecModel,
     drafter_block_size: u32,
     enable_mtp: bool,
     allow_batch_mtp: bool,
@@ -347,11 +350,12 @@ pub const Slot = struct {
                 params.enable_drafter and params.speech == null,
                 params.vision_embeddings != null,
                 params.mrope_pos != null,
-                params.dflash != null,
+                params.dflash != null or params.solospec != null,
                 config,
             ),
             .drafter = params.drafter,
             .dflash = params.dflash,
+            .solospec = params.solospec,
             .drafter_block_size = params.drafter_block_size,
             .enable_mtp = params.enable_mtp and params.speech == null,
             .speech = params.speech,

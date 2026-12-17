@@ -73,6 +73,7 @@ const ChatConfig = chat_mod.ChatConfig;
 const VisionEncoder = handles.VisionEncoder;
 const DrafterModel = handles.DrafterModel;
 const DflashModel = handles.DflashModel;
+const SoloSpecModel = handles.SoloSpecModel;
 const mtp_mod = @import("../../sdk/spec/mtp/mtp.zig");
 const HotPrefixCache = handles.HotPrefixCache;
 const TokenizeCache = tokenize_cache_mod.TokenizeCache;
@@ -206,6 +207,8 @@ pub const LoadedModel = struct {
     /// loader's config-contract probe; `drafter_path`/`drafter_block_size`
     /// are shared between the two sidecar kinds.
     dflash: ?*DflashModel = null,
+    /// SoloSpec self-speculative LoRA + LiteTree drafter. Mutually exclusive with `drafter`/`dflash`.
+    solospec: ?*SoloSpecModel = null,
     /// Echoed in `/v1/models` so the Swift app can show the drafter checkpoint
     /// path; empty when no drafter is loaded. Allocator-owned dupe.
     drafter_path: []const u8,
@@ -358,9 +361,14 @@ pub const LoadedModel = struct {
         return e.info.max_concurrent;
     }
 
-    /// A drafter is loaded: the GPU's (Gemma assistant or DFlash), or the engine's (its dir in `drafter_path`).
+    /// A drafter is loaded: the GPU's (Gemma assistant, DFlash, or SoloSpec), or the engine's (its dir in `drafter_path`).
     pub fn hasDrafter(self: *const LoadedModel) bool {
-        return self.drafter != null or self.dflash != null or (self.engine != null and self.drafter_path.len > 0);
+        return self.drafter != null or self.dflash != null or self.solospec != null or (self.engine != null and self.drafter_path.len > 0);
+    }
+
+    /// Block-parallel drafter loaded (DFlash or SoloSpec).
+    pub fn hasBlockDrafter(self: *const LoadedModel) bool {
+        return self.dflash != null or self.solospec != null;
     }
 
     /// Served by an engine that is not MLX (no Transformer, no MLX memory).

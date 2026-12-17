@@ -23,6 +23,7 @@ const Transformer = handles.Transformer;
 const VisionEncoder = handles.VisionEncoder;
 const DrafterModel = handles.DrafterModel;
 const DflashModel = handles.DflashModel;
+const SoloSpecModel = handles.SoloSpecModel;
 const Slot = handles.Slot;
 const PromiseLedger = params.PromiseLedger;
 const VisionEncodeRequest = requests.VisionEncodeRequest;
@@ -158,6 +159,7 @@ pub const Scheduler = struct {
     vision_encoder: ?*VisionEncoder,
     drafter: ?*DrafterModel,
     dflash: ?*DflashModel = null,
+    solospec: ?*SoloSpecModel = null,
     drafter_block_size: u32,
     kv_quant_config: KVQuantConfig,
     /// `LoadParams.ctx_size` — the --ctx-size launch flag, kept for sizing
