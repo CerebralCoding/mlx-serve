@@ -28,6 +28,9 @@ const Linear = bases.blocks.linear.Linear;
 /// An expert bank `[E, out, in]` and its quant geometry.
 pub const Bank = struct { w: Array, s: Array = .{}, b: Array = .{}, qp: QuantParams };
 
+/// SoloSpec Sec. 3.5: route MoE draft passes to top-4 instead of top-8; verification stays exact.
+pub const SOLOSPEC_DRAFT_TOP_K: c_int = 4;
+
 /// The routing and every expert arm work per token, so N slots of one row each are one call.
 pub const supports_batched_rows = true;
 
@@ -69,10 +72,10 @@ fn adoptRouting(g: *Graph, r: anytype) !Routed {
     return .{ .inds = inds, .scores = try g.adopt(r.norm_scores) };
 }
 
-fn route(w: *const Weights, g: *Graph, logits: Array) !Routed {
-    if (try router_kernel.moeRouterTopK(g.s, logits, .{ .ctx = null }, w.top_k, .softmax, true, 1.0, ops.dtype(logits), 0, 0, null)) |r| return adoptRouting(g, r);
-    if (w.route_fn.ctx != null) if (try compiled.apply(g, w.route_fn, &.{logits}, 2)) |o| return .{ .inds = o[0], .scores = o[1] };
-    return adoptRouting(g, try routing.moeRoutingChain(logits, w.top_k, g.s));
+fn route(w: *const Weights, g: *Graph, logits: Array, top_k: c_int) !Routed {
+    if (try router_kernel.moeRouterTopK(g.s, logits, .{ .ctx = null }, top_k, .softmax, true, 1.0, ops.dtype(logits), 0, 0, null)) |r| return adoptRouting(g, r);
+    if (top_k == w.top_k and w.route_fn.ctx != null) if (try compiled.apply(g, w.route_fn, &.{logits}, 2)) |o| return .{ .inds = o[0], .scores = o[1] };
+    return adoptRouting(g, try routing.moeRoutingChain(logits, top_k, g.s));
 }
 
 /// `gelu_tanh(gate) * up` as the engine's `computeGeglu` takes it: the table kernel, the compiled GeGLU, the ops.
@@ -99,13 +102,15 @@ fn expertMm(g: *Graph, x: Array, bank: *const Bank, lhs: Array, rhs: Array, is_s
 }
 
 /// The weighted expert sum `[B, S, hidden]` for `x` (the experts' input), routed off `router_x` (the raw residual).
-pub fn forward(w: *const Weights, parent: *Graph, eps: f32, router_x: Array, x: Array) !Array {
+/// `draft_top_k > 0` narrows routing to `min(draft_top_k, w.top_k)` for SoloSpec draft passes; 0 keeps `w.top_k`.
+pub fn forward(w: *const Weights, parent: *Graph, eps: f32, router_x: Array, x: Array, draft_top_k: c_int) !Array {
     var t = parent.scope();
     defer t.deinit();
     const g = &t;
     const normed = try g.rmsNorm(router_x, w.router_scale, eps);
     const logits = try w.router.forward(g, normed);
-    var r = try route(w, g, logits);
+    const k = if (draft_top_k > 0 and draft_top_k < w.top_k) draft_top_k else w.top_k;
+    var r = try route(w, g, logits, k);
     if (ops.dtype(r.scores) != ops.dtype(x)) r.scores = try g.astype(r.scores, ops.dtype(x));
     if (w.per_expert_scale.ctx != null) r.scores = try g.mul(r.scores, try g.call(mlx.mlx_take, .{ w.per_expert_scale, r.inds }));
 
