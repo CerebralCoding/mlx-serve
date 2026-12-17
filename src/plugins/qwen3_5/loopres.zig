@@ -13,6 +13,7 @@ const block = @import("../../sdk/bases/block.zig");
 const run_mod = @import("../../sdk/bases/run.zig");
 const log = @import("../../sdk/util/log.zig");
 const config = @import("config.zig");
+const kernels = @import("loopres_kernels.zig");
 
 const Array = ops.Array;
 const Graph = ops.Graph;
@@ -92,19 +93,16 @@ pub fn staticSources(lr: LoopRes, num_sb: u32, pass_idx: u32, site_idx: u32, out
 /// Pre-gathered FP32 weights for one `(pass_idx, site_idx)` routing site.
 const SiteSpec = struct {
     bank_ids: []u32,
-    /// One `[1, 1, H, d_h]` f32 key offset per source `j` in `0..K`.
-    k_loop_j: []Array,
-    /// `[1, 1, H, K]` f32 relative bias.
+    /// `[K, H, d_h]` contiguous f32 key offsets gathered for this site's sources.
+    k_loop_g: Array,
+    /// `[H, K]` contiguous f32 relative bias.
     rel_bias_g: Array,
-    /// `[1, 1, D]` f32 pseudo-query vector.
+    /// `[1, D]` f32 pseudo-query vector.
     w_pseudo_s: Array,
 
     fn deinit(sp: *SiteSpec) void {
         gpa.free(sp.bank_ids);
-        for (sp.k_loop_j) |a| if (a.ctx != null) {
-            _ = mlx.mlx_array_free(a);
-        };
-        gpa.free(sp.k_loop_j);
+        if (sp.k_loop_g.ctx != null) _ = mlx.mlx_array_free(sp.k_loop_g);
         if (sp.rel_bias_g.ctx != null) _ = mlx.mlx_array_free(sp.rel_bias_g);
         if (sp.w_pseudo_s.ctx != null) _ = mlx.mlx_array_free(sp.w_pseudo_s);
     }
@@ -120,8 +118,10 @@ pub const Router = struct {
     head_dim: u32,
     eps: f32,
     scale: f32,
-    /// Gemma RMSNorm scale `1.0 + norm_key.weight` (`[D]` f32).
-    norm_key_scale: Array = .{},
+    /// Gemma RMSNorm scale `1.0 + norm_key.weight` reshaped `[H, d_h]` f32.
+    norm_key_scale_h: Array = .{},
+    /// `[1]` f32 epsilon buffer passed to `msv_loopres_inv_rms`.
+    eps_arr: Array = .{},
     /// Gemma RMSNorm scale `1.0 + norm_query.weight` (`[D]` f32), empty when `query_rank == 0`.
     norm_query_scale: Array = .{},
     /// Transposed low-rank query projections per site (`[D, rank]` and `[rank, D]` f32).
@@ -131,7 +131,8 @@ pub const Router = struct {
     sites: []SiteSpec = &.{},
 
     pub fn deinit(r: *Router) void {
-        if (r.norm_key_scale.ctx != null) _ = mlx.mlx_array_free(r.norm_key_scale);
+        if (r.norm_key_scale_h.ctx != null) _ = mlx.mlx_array_free(r.norm_key_scale_h);
+        if (r.eps_arr.ctx != null) _ = mlx.mlx_array_free(r.eps_arr);
         if (r.norm_query_scale.ctx != null) _ = mlx.mlx_array_free(r.norm_query_scale);
         for (r.a_q_t) |a| if (a.ctx != null) {
             _ = mlx.mlx_array_free(a);
@@ -209,7 +210,9 @@ pub const Router = struct {
         defer _ = mlx.mlx_array_free(raw_nk);
         try expectShape(raw_nk, &.{@intCast(hidden)});
         const nk_f32 = try g.addScalar(try g.astype(raw_nk, .float32), 1.0);
-        r.norm_key_scale = g.escape(nk_f32);
+        // Contiguous [H, d_h] layout expected by msv_loopres_depth_attn.
+        r.norm_key_scale_h = g.escape(try g.contiguous(try g.reshape(nk_f32, &.{ @intCast(num_heads), @intCast(head_dim) })));
+        r.eps_arr = g.escape(try g.fromSlice(f32, &.{eps}, &.{1}));
 
         const raw_kl = try getTensor(tensors, "loopres.k_loop");
         defer _ = mlx.mlx_array_free(raw_kl);
@@ -258,9 +261,10 @@ pub const Router = struct {
 
         const active_passes = lr.num_loops - 1;
         r.sites = try gpa.alloc(SiteSpec, active_passes * num_sites);
-        for (r.sites) |*sp| sp.* = .{ .bank_ids = &.{}, .k_loop_j = &.{}, .rel_bias_g = .{}, .w_pseudo_s = .{} };
+        for (r.sites) |*sp| sp.* = .{ .bank_ids = &.{}, .k_loop_g = .{}, .rel_bias_g = .{}, .w_pseudo_s = .{} };
 
         var src_buf: [LoopRes.max_key_ids]SourceEntry = undefined;
+        var kids_i32: [LoopRes.max_key_ids]i32 = undefined;
         var rids_i32: [LoopRes.max_key_ids]i32 = undefined;
         for (0..active_passes) |p_u| {
             const pass_idx: u32 = @intCast(p_u + 2);
@@ -272,40 +276,44 @@ pub const Router = struct {
 
                 const sp = &r.sites[p_u * num_sites + s_u];
                 sp.bank_ids = try gpa.alloc(u32, k_len);
-                sp.k_loop_j = try gpa.alloc(Array, k_len);
-                @memset(sp.k_loop_j, .{});
 
                 for (src_buf[0..k_len], 0..) |e, j| {
                     sp.bank_ids[j] = e.bank_idx;
+                    kids_i32[j] = @intCast(e.key_id);
                     rids_i32[j] = @intCast(e.rel_id);
-                    const row = try g.sliceAxis(k_loop_f32, 0, @intCast(e.key_id), @intCast(e.key_id + 1));
-                    const reshaped = try g.contiguous(try g.reshape(row, &.{ 1, 1, @intCast(num_heads), @intCast(head_dim) }));
-                    sp.k_loop_j[j] = g.escape(reshaped);
                 }
+
+                // Materialize contiguous [K, H, d_h] and [H, K] slices so depthAttn reads zero-copy.
+                const k_idx = try g.fromSlice(i32, kids_i32[0..k_len], &.{@intCast(k_len)});
+                const kl_g = try g.contiguous(try g.reshape(
+                    try g.take(k_loop_f32, k_idx, 0),
+                    &.{ @intCast(k_len), @intCast(num_heads), @intCast(head_dim) },
+                ));
+                sp.k_loop_g = g.escape(kl_g);
 
                 const rb_site = try g.reshape(
                     try g.sliceAxis(rel_bias_f32, 0, @intCast(site_idx), @intCast(site_idx + 1)),
                     &.{ @intCast(num_heads), @intCast(num_key_ids) },
                 );
                 const r_idx = try g.fromSlice(i32, rids_i32[0..k_len], &.{@intCast(k_len)});
-                const rb_g = try g.contiguous(try g.reshape(try g.take(rb_site, r_idx, 1), &.{ 1, 1, @intCast(num_heads), @intCast(k_len) }));
-                sp.rel_bias_g = g.escape(rb_g);
+                sp.rel_bias_g = g.escape(try g.contiguous(try g.take(rb_site, r_idx, 1)));
 
                 const wp_p = try g.sliceAxis(w_pseudo_f32, 0, p_slot, p_slot + 1);
                 const wp_s = try g.sliceAxis(wp_p, 1, @intCast(site_idx), @intCast(site_idx + 1));
-                sp.w_pseudo_s = g.escape(try g.contiguous(try g.reshape(wp_s, &.{ 1, 1, @intCast(hidden) })));
+                sp.w_pseudo_s = g.escape(try g.contiguous(try g.reshape(wp_s, &.{ 1, @intCast(hidden) })));
             }
         }
 
         // Materialize every detached FP32 buffer before freeing the raw safetensors map.
         var to_eval: std.ArrayList(Array) = .empty;
         defer to_eval.deinit(gpa);
-        try to_eval.append(gpa, r.norm_key_scale);
+        try to_eval.append(gpa, r.norm_key_scale_h);
+        try to_eval.append(gpa, r.eps_arr);
         if (r.norm_query_scale.ctx != null) try to_eval.append(gpa, r.norm_query_scale);
         try to_eval.appendSlice(gpa, r.a_q_t);
         try to_eval.appendSlice(gpa, r.b_q_t);
         for (r.sites) |sp| {
-            try to_eval.appendSlice(gpa, sp.k_loop_j);
+            try to_eval.append(gpa, sp.k_loop_g);
             try to_eval.append(gpa, sp.rel_bias_g);
             try to_eval.append(gpa, sp.w_pseudo_s);
         }
@@ -313,61 +321,84 @@ pub const Router = struct {
         return r;
     }
 
-    /// Pre-computes FP32 Gemma RMSNorm_k(v) once when inserting `v` (`[B, T, D]`) into the bank.
-    pub fn computeKeyNorm(r: *const Router, g: *Graph, v: Array) !Array {
+    /// Computes `[1, B*T]` FP32 `rsqrt(mean(v^2, -1) + eps)` once per bank state so keys normalize on the fly.
+    pub fn computeInvRms(r: *const Router, g: *Graph, v: Array) !Array {
         var lg = g.scope();
         defer lg.deinit();
-        const vf = try lg.astype(v, .float32);
-        return g.keep(try lg.rmsNorm(vf, r.norm_key_scale, r.eps));
+        const sh = ops.shape(v);
+        const n_rows: c_int = sh[0] * sh[1];
+        const v_2d = try lg.reshape(v, &.{ n_rows, sh[2] });
+        if (try kernels.invRms(v_2d, r.eps_arr, g.s)) |inv| {
+            const owned = try lg.adopt(inv);
+            return g.keep(try lg.reshape(owned, &.{ 1, n_rows }));
+        }
+        const vf = try lg.astype(v_2d, .float32);
+        const ms = try lg.mean(try lg.square(vf), -1, false);
+        const inv = try lg.rsqrt(try lg.addScalar(ms, r.eps));
+        return g.keep(try lg.reshape(inv, &.{ 1, n_rows }));
     }
 
     /// FP32 multi-head depth-wise attention over the bank at `(pass_idx, site_idx)`, returned in `h_curr`'s dtype.
-    pub fn route(r: *const Router, g: *Graph, bank: []const Array, norm_bank: []const Array, pass_idx: u32, site_idx: u32) !Array {
+    pub fn route(r: *const Router, g: *Graph, bank: []const Array, inv_rms_bank: []const Array, pass_idx: u32, site_idx: u32) !Array {
         var lg = g.scope();
         defer lg.deinit();
 
         const sp = r.siteOf(pass_idx, site_idx);
         const k_len = sp.bank_ids.len;
+        const k_c: c_int = @intCast(k_len);
         const h_curr = bank[sp.bank_ids[k_len - 1]];
         const sh = ops.shape(h_curr);
         const act_dt = ops.dtype(h_curr);
         const batch: c_int = sh[0];
         const rows: c_int = sh[1];
+        const n_rows: c_int = batch * rows;
         const hidden: c_int = @intCast(r.hidden);
         const heads: c_int = @intCast(r.cfg.num_heads);
         const dh: c_int = @intCast(r.head_dim);
 
         const q_full = blk: {
             if (r.cfg.query_rank > 0) {
-                const hc_f = try lg.astype(h_curr, .float32);
+                const hc_2d = try lg.reshape(h_curr, &.{ n_rows, hidden });
+                const hc_f = try lg.astype(hc_2d, .float32);
                 const hc_norm = try lg.rmsNorm(hc_f, r.norm_query_scale, r.eps);
                 const q_mid = try lg.silu(try lg.matmul(hc_norm, r.a_q_t[site_idx]));
                 const q_tok = try lg.matmul(q_mid, r.b_q_t[site_idx]);
                 break :blk try lg.add(sp.w_pseudo_s, q_tok);
             }
-            break :blk try lg.broadcast(sp.w_pseudo_s, &.{ batch, rows, hidden });
+            break :blk try lg.broadcast(sp.w_pseudo_s, &.{ n_rows, hidden });
         };
-        const q_h = try lg.reshape(q_full, &.{ batch, rows, heads, dh });
+        const q_h = try lg.reshape(q_full, &.{ n_rows, heads, dh });
 
-        var logit_parts: [LoopRes.max_key_ids]Array = undefined;
+        var v_parts: [LoopRes.max_key_ids]Array = undefined;
+        var inv_parts: [LoopRes.max_key_ids]Array = undefined;
         for (sp.bank_ids, 0..) |bidx, j| {
-            const vn_j = try lg.reshape(norm_bank[bidx], &.{ batch, rows, heads, dh });
-            const k_h = try lg.add(vn_j, sp.k_loop_j[j]);
-            const dot = try lg.sum(try lg.mul(q_h, k_h), 3, false);
-            logit_parts[j] = try lg.expandDims(try lg.mulScalar(dot, r.scale), 3);
+            v_parts[j] = try lg.reshape(bank[bidx], &.{ 1, n_rows, heads, dh });
+            inv_parts[j] = inv_rms_bank[bidx];
         }
-        const logits = try lg.add(try lg.concat(logit_parts[0..k_len], 3), sp.rel_bias_g);
-        const alpha = try lg.softmax(logits, 3, true);
+        const v_stack = try lg.concat(v_parts[0..k_len], 0);
+        const inv_stack = try lg.concat(inv_parts[0..k_len], 0);
 
-        var h_acc = try lg.zeros(&.{ batch, rows, heads, dh }, .float32);
-        for (sp.bank_ids, 0..) |bidx, j| {
-            const w_j = try lg.sliceAxis(alpha, 3, @intCast(j), @intCast(j + 1));
-            const v_j = try lg.reshape(try lg.astype(bank[bidx], .float32), &.{ batch, rows, heads, dh });
-            h_acc = try lg.add(h_acc, try lg.mul(w_j, v_j));
+        if (try kernels.depthAttn(q_h, v_stack, inv_stack, r.norm_key_scale_h, sp.k_loop_g, sp.rel_bias_g, g.s)) |out_h| {
+            const owned = try lg.adopt(out_h);
+            return g.keep(try lg.reshape(owned, &.{ batch, rows, hidden }));
         }
 
-        const out_f32 = try lg.reshape(h_acc, &.{ batch, rows, hidden });
-        return g.keep(try lg.astype(out_f32, act_dt));
+        // Exact FP32 op-chain fallback on CPU streams or K > MAX_K.
+        const v_f = try lg.astype(v_stack, .float32);
+        const inv_4d = try lg.reshape(inv_stack, &.{ k_c, n_rows, 1, 1 });
+        const nk_4d = try lg.reshape(r.norm_key_scale_h, &.{ 1, 1, heads, dh });
+        const vn = try lg.mul(try lg.mul(v_f, inv_4d), nk_4d);
+        const kl_4d = try lg.reshape(sp.k_loop_g, &.{ k_c, 1, heads, dh });
+        const k_h = try lg.add(vn, kl_4d);
+        const q_4d = try lg.reshape(q_h, &.{ 1, n_rows, heads, dh });
+        const dots = try lg.sum(try lg.mul(q_4d, k_h), 3, false);
+        const dots_nhk = try lg.transpose(try lg.mulScalar(dots, r.scale), &.{ 1, 2, 0 });
+        const rb_3d = try lg.reshape(sp.rel_bias_g, &.{ 1, heads, k_c });
+        const alpha = try lg.softmax(try lg.add(dots_nhk, rb_3d), 2, true);
+        const alpha_4d = try lg.reshape(try lg.transpose(alpha, &.{ 2, 0, 1 }), &.{ k_c, n_rows, heads, 1 });
+        const out_f32 = try lg.sum(try lg.mul(alpha_4d, v_f), 0, false);
+        const out_dt = try lg.astype(out_f32, act_dt);
+        return g.keep(try lg.reshape(out_dt, &.{ batch, rows, hidden }));
     }
 };
 
@@ -465,7 +496,7 @@ pub fn Looped(comptime Base: type) type {
             var visit: u32 = 0;
 
             var bank: [LoopRes.max_key_ids]Array = @splat(.{});
-            var norm_bank: [LoopRes.max_key_ids]Array = @splat(.{});
+            var inv_rms_bank: [LoopRes.max_key_ids]Array = @splat(.{});
 
             // 1. Prelude: physical layers [0, loop_start)
             for (0..lr.loop_start) |i_u| {
@@ -476,7 +507,7 @@ pub fn Looped(comptime Base: type) type {
             }
             if (lr.include_prelude) {
                 bank[0] = try g.keep(h);
-                norm_bank[0] = try router.computeKeyNorm(g, h);
+                inv_rms_bank[0] = try router.computeInvRms(g, h);
             }
 
             // 2. Recurrent core Pass 1 (r == 1): physical layers [loop_start, loop_end)
@@ -490,7 +521,7 @@ pub fn Looped(comptime Base: type) type {
                 }
                 const bidx: usize = 1 + s_u;
                 bank[bidx] = try g.keep(h);
-                norm_bank[bidx] = try router.computeKeyNorm(g, h);
+                inv_rms_bank[bidx] = try router.computeInvRms(g, h);
             }
 
             // 3. Recurrent core Passes r = 2..R
@@ -500,7 +531,7 @@ pub fn Looped(comptime Base: type) type {
                 for (0..num_sb) |s_u| {
                     const s_idx: u32 = @intCast(s_u);
                     if (lr.granularity == .superblock or s_idx == 0) {
-                        const routed = try router.route(g, &bank, &norm_bank, r_pass, s_idx);
+                        const routed = try router.route(g, &bank, &inv_rms_bank, r_pass, s_idx);
                         g.drop(h);
                         h = routed;
                         if (carried) |old| {
@@ -526,10 +557,10 @@ pub fn Looped(comptime Base: type) type {
                     }
                     const bidx: usize = 1 + (r_pass - 1) * num_sb + s_u;
                     bank[bidx] = try g.keep(h);
-                    norm_bank[bidx] = try router.computeKeyNorm(g, h);
+                    inv_rms_bank[bidx] = try router.computeInvRms(g, h);
                 }
                 if (lr.exit_attn) {
-                    const exited = try router.route(g, &bank, &norm_bank, r_pass, num_sb);
+                    const exited = try router.route(g, &bank, &inv_rms_bank, r_pass, num_sb);
                     g.drop(h);
                     h = exited;
                     if (carried) |old| {
@@ -547,9 +578,9 @@ pub fn Looped(comptime Base: type) type {
                 g.drop(b.*);
                 b.* = .{};
             };
-            for (&norm_bank) |*nb| if (nb.ctx != null) {
-                g.drop(nb.*);
-                nb.* = .{};
+            for (&inv_rms_bank) |*ib| if (ib.ctx != null) {
+                g.drop(ib.*);
+                ib.* = .{};
             };
 
             // 4. Coda: physical layers [loop_end, num_hidden_layers)
@@ -720,12 +751,12 @@ test "loopres: FP32 router matches independent f64 reference across sites and pr
     var g = Graph.init(a, s);
     defer g.deinit();
     var bank: [5]Array = undefined;
-    var norm_bank: [5]Array = undefined;
+    var inv_rms_bank: [5]Array = undefined;
     for (0..5) |bi| {
         // Store bank tensors as bf16 (quantized to exact bf16 values) to mirror runtime precision.
         const f_arr = try g.fromSlice(f32, &raw_bank[bi], &.{ B, T, D });
         bank[bi] = try g.astype(f_arr, .bfloat16);
-        norm_bank[bi] = try router.computeKeyNorm(&g, bank[bi]);
+        inv_rms_bank[bi] = try router.computeInvRms(&g, bank[bi]);
         // Read back the bf16-rounded values into raw_bank so the f64 reference sees the exact same inputs.
         const rounded = try evalToF32(a, bank[bi], s);
         defer a.free(rounded);
@@ -750,7 +781,7 @@ test "loopres: FP32 router matches independent f64 reference across sites and pr
     // Check every site s = 0, 1, 2 (exit_attn) on pass r = 2 against exact f64 reference.
     var src_buf: [LoopRes.max_key_ids]SourceEntry = undefined;
     for (0..num_sites) |site| {
-        const got_arr = try router.route(&g, &bank, &norm_bank, 2, @intCast(site));
+        const got_arr = try router.route(&g, &bank, &inv_rms_bank, 2, @intCast(site));
         try testing.expectEqual(ops.Dtype.bfloat16, ops.dtype(got_arr));
         const got = try evalToF32(a, got_arr, s);
         defer a.free(got);
@@ -809,13 +840,127 @@ test "loopres: FP32 router matches independent f64 reference across sites and pr
 
     // Batch independence: slot 1 alone matches row 1 of the 2-slot batch bit-for-bit.
     var solo_bank: [5]Array = undefined;
-    var solo_norm: [5]Array = undefined;
+    var solo_inv: [5]Array = undefined;
     for (0..5) |bi| {
         solo_bank[bi] = try g.sliceAxis(bank[bi], 0, 1, 2);
-        solo_norm[bi] = try router.computeKeyNorm(&g, solo_bank[bi]);
+        solo_inv[bi] = try router.computeInvRms(&g, solo_bank[bi]);
     }
-    const batch_out = try router.route(&g, &bank, &norm_bank, 2, 2);
+    const batch_out = try router.route(&g, &bank, &inv_rms_bank, 2, 2);
     const batch_slot1 = try g.sliceAxis(batch_out, 0, 1, 2);
-    const solo_out = try router.route(&g, &solo_bank, &solo_norm, 2, 2);
+    const solo_out = try router.route(&g, &solo_bank, &solo_inv, 2, 2);
     try ops.expectBitEqual(solo_out, batch_slot1);
+}
+
+test "loopres: GPU Metal router matches CPU op-chain across sites and preserves batch independence" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const cpu_s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu_s);
+    const gpu_s = mlx.gpuStream();
+
+    const D: usize = 512;
+    const H: usize = 8;
+    const rank: usize = 16;
+    const num_sb: usize = 2;
+    const num_sites: usize = 3;
+    const max_loops: usize = 3;
+    const num_key_ids: usize = 1 + max_loops * num_sb;
+    const num_pass_slots: usize = max_loops - 1;
+    const eps: f32 = 1e-6;
+    const lr: LoopRes = .{
+        .loop_start = 4,
+        .loop_end = 12,
+        .num_loops = 2,
+        .max_loops = max_loops,
+        .granularity = .superblock,
+        .window = 2,
+        .include_prelude = true,
+        .query_rank = rank,
+        .exit_attn = true,
+        .num_heads = H,
+    };
+
+    const nk_w = try a.alloc(f32, D);
+    defer a.free(nk_w);
+    const nq_w = try a.alloc(f32, D);
+    defer a.free(nq_w);
+    const k_loop = try a.alloc(f32, num_key_ids * D);
+    defer a.free(k_loop);
+    const w_pseudo = try a.alloc(f32, num_pass_slots * num_sites * D);
+    defer a.free(w_pseudo);
+    const rel_bias = try a.alloc(f32, num_sites * H * num_key_ids);
+    defer a.free(rel_bias);
+    fillDet(nk_w, 601, 0.4);
+    fillDet(nq_w, 602, 0.4);
+    fillDet(k_loop, 603, 0.5);
+    fillDet(w_pseudo, 604, 0.5);
+    fillDet(rel_bias, 605, 1.5);
+
+    const map = mlx.mlx_map_string_to_array_new();
+    defer _ = mlx.mlx_map_string_to_array_free(map);
+    try putF32(map, "loopres.norm_key.weight", nk_w, &.{D});
+    try putF32(map, "loopres.norm_query.weight", nq_w, &.{D});
+    try putF32(map, "loopres.k_loop", k_loop, &.{ num_key_ids, D });
+    try putF32(map, "loopres.w_pseudo", w_pseudo, &.{ num_pass_slots, num_sites, D });
+    try putF32(map, "loopres.rel_bias", rel_bias, &.{ num_sites, H, num_key_ids });
+    const a_buf = try a.alloc(f32, rank * D);
+    defer a.free(a_buf);
+    const b_buf = try a.alloc(f32, D * rank);
+    defer a.free(b_buf);
+    var kb: [64]u8 = undefined;
+    for (0..num_sites) |site| {
+        fillDet(a_buf, 700 + site, 0.2);
+        fillDet(b_buf, 800 + site, 0.2);
+        try putF32(map, try std.fmt.bufPrintSentinel(&kb, "loopres.A_q.{d}", .{site}, 0), a_buf, &.{ rank, D });
+        try putF32(map, try std.fmt.bufPrintSentinel(&kb, "loopres.B_q.{d}", .{site}, 0), b_buf, &.{ D, rank });
+    }
+
+    var cpu_r = try Router.loadFromMap(map, D, 4, eps, lr, cpu_s);
+    defer cpu_r.deinit();
+    var gpu_r = try Router.loadFromMap(map, D, 4, eps, lr, gpu_s);
+    defer gpu_r.deinit();
+
+    const B: usize = 2;
+    const T: usize = 3;
+    const raw = try a.alloc(f32, B * T * D);
+    defer a.free(raw);
+    var cg = Graph.init(a, cpu_s);
+    defer cg.deinit();
+    var gg = Graph.init(a, gpu_s);
+    defer gg.deinit();
+    var c_bank: [5]Array = undefined;
+    var c_inv: [5]Array = undefined;
+    var g_bank: [5]Array = undefined;
+    var g_inv: [5]Array = undefined;
+    for (0..5) |bi| {
+        fillDet(raw, 900 + bi, 2.0);
+        c_bank[bi] = try cg.astype(try cg.fromSlice(f32, raw, &.{ B, T, D }), .bfloat16);
+        c_inv[bi] = try cpu_r.computeInvRms(&cg, c_bank[bi]);
+        g_bank[bi] = try gg.astype(try gg.fromSlice(f32, raw, &.{ B, T, D }), .bfloat16);
+        g_inv[bi] = try gpu_r.computeInvRms(&gg, g_bank[bi]);
+    }
+
+    for (0..num_sites) |site| {
+        const want = try evalToF32(a, try cpu_r.route(&cg, &c_bank, &c_inv, 2, @intCast(site)), cpu_s);
+        defer a.free(want);
+        const got = try evalToF32(a, try gpu_r.route(&gg, &g_bank, &g_inv, 2, @intCast(site)), gpu_s);
+        defer a.free(got);
+        for (want, got) |w, y| try testing.expectApproxEqAbs(w, y, 2e-2);
+    }
+
+    // GPU batch independence: slot 1 alone matches row 1 of the 2-slot batch bit-for-bit.
+    var solo_bank: [5]Array = undefined;
+    var solo_inv: [5]Array = undefined;
+    for (0..5) |bi| {
+        solo_bank[bi] = try gg.sliceAxis(g_bank[bi], 0, 1, 2);
+        solo_inv[bi] = try gpu_r.computeInvRms(&gg, solo_bank[bi]);
+    }
+    const batch_out = try gpu_r.route(&gg, &g_bank, &g_inv, 2, 2);
+    const batch_slot1 = try gg.sliceAxis(batch_out, 0, 1, 2);
+    const solo_out = try gpu_r.route(&gg, &solo_bank, &solo_inv, 2, 2);
+    try ops.expectBitEqual(solo_out, batch_slot1);
+}
+
+test {
+    _ = kernels;
 }

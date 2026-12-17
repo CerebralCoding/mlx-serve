@@ -8,6 +8,7 @@ const env = @import("../../../env.zig");
 const builtin = @import("builtin");
 const mlx = @import("../../../mlx/ffi.zig");
 const spec = @import("spec.zig");
+const gates = @import("gates.zig");
 const registry = @import("registry.zig");
 
 /// The translator's M1 and M2 targets (phones left out); a family's limit is its lowest.
@@ -130,20 +131,17 @@ fn functionName(source: []const u8) ?[]const u8 {
     return source[at + key.len .. end];
 }
 
-// ── tests ──
-
-test "kernel contract offline: each record's M1/M2 limit is what the toolchain compiles" {
+/// Checks `kernels` against M1/M2 `metal-tt` builds when `MLX_SERVE_KERNEL_CONTRACT_OFFLINE` is set.
+pub fn check(gpa: std.mem.Allocator, io: std.Io, kernels: []const gates.Kernel) !void {
     const dir = env.get(.MLX_SERVE_KERNEL_CONTRACT_OFFLINE) orelse return error.SkipZigTest;
     if (!builtin.os.tag.isDarwin() or mlx.noGpuBackend()) return error.SkipZigTest;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const x = Ctx{ .a = a, .io = std.testing.io, .dir = std.mem.span(dir), .os_major = osMajor() };
+    const x = Ctx{ .a = a, .io = io, .dir = std.mem.span(dir), .os_major = osMajor() };
     try std.Io.Dir.cwd().createDirPath(x.io, x.dir);
-    var set = try registry.build(std.testing.allocator);
-    defer set.deinit();
     var bad: usize = 0;
-    for (set.kernels.items) |k| {
+    for (kernels) |k| {
         const launch_of = k.vt.launch orelse continue;
         const l = launch_of(k.ctx);
         if (!l.offline) continue;
@@ -173,4 +171,12 @@ test "kernel contract offline: each record's M1/M2 limit is what the toolchain c
         }
     }
     try std.testing.expectEqual(@as(usize, 0), bad);
+}
+
+// ── tests ──
+
+test "kernel contract offline: each record's M1/M2 limit is what the toolchain compiles" {
+    var set = try registry.build(std.testing.allocator);
+    defer set.deinit();
+    try check(std.testing.allocator, std.testing.io, set.kernels.items);
 }
