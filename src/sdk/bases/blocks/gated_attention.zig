@@ -92,6 +92,7 @@ pub const GatedAttention = struct {
     pub const kind: block.Kind = .mixer;
     pub const supports_batched_rows = true;
     pub const serves_bidirectional = true;
+    pub const serves_onepass = true;
     pub const Weights = struct {
         q: Proj,
         k: Proj,

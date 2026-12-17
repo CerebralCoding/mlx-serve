@@ -209,6 +209,12 @@ pub fn servesBidirectional(comptime B: type) bool {
     return @hasDecl(B, "serves_bidirectional") and B.serves_bidirectional;
 }
 
+/// A block honours `Ctx.onepass_verify_rows`: verifies `[0..V)` and updates KV/recurrent state while drafting
+/// `[V..V+D)` bidirectionally without mutating committed state. A base serves it only when every mixer does.
+pub fn servesOnePass(comptime B: type) bool {
+    return @hasDecl(B, "serves_onepass") and B.serves_onepass;
+}
+
 /// One of two blocks per layer (a mixer or an MLP each): a switch, never an indirect call. Nest for more kinds.
 pub fn Either(comptime A: type, comptime B: type) type {
     check(A, &.{ .mixer, .mlp });
@@ -217,6 +223,7 @@ pub fn Either(comptime A: type, comptime B: type) type {
         pub const kind: Kind = .mixer;
         pub const supports_batched_rows = A.supports_batched_rows and B.supports_batched_rows;
         pub const serves_bidirectional = servesBidirectional(A) and servesBidirectional(B);
+        pub const serves_onepass = servesOnePass(A) and servesOnePass(B);
         pub const Weights = union(enum) { first: A.Weights, second: B.Weights };
         pub const First = A;
         pub const Second = B;
@@ -303,6 +310,29 @@ test "bases block: batched rows hold only when every block serves them; Either c
     try testing.expect(!E.supports_batched_rows and E.kind == .mixer);
     try testing.expectEqual(@as(?[]const u8, null), comptime reason(E, &.{.mixer}));
     try testing.expect(Either(Good, Good).supports_batched_rows);
+    const BidirOnly = struct {
+        pub const kind: Kind = .mixer;
+        pub const supports_batched_rows = true;
+        pub const serves_bidirectional = true;
+        pub const Weights = struct {};
+        pub fn forward(_: *const Weights, _: *Ctx, x: Array) !Array {
+            return x;
+        }
+    };
+    const OnePassCapable = struct {
+        pub const kind: Kind = .mixer;
+        pub const supports_batched_rows = true;
+        pub const serves_bidirectional = true;
+        pub const serves_onepass = true;
+        pub const Weights = struct {};
+        pub fn forward(_: *const Weights, _: *Ctx, x: Array) !Array {
+            return x;
+        }
+    };
+    try testing.expect(!servesOnePass(BidirOnly));
+    try testing.expect(servesOnePass(OnePassCapable));
+    try testing.expect(!Either(OnePassCapable, BidirOnly).serves_onepass);
+    try testing.expect(Either(OnePassCapable, OnePassCapable).serves_onepass);
 }
 
 test "bases block: a forward's memo builds once and keeps it past the layer's graph; without one every call builds" {

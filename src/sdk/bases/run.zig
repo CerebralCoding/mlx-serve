@@ -253,7 +253,7 @@ fn run(comptime Base: type, m: *Model(Base), f: *const abi.Forward, out: *abi.Fo
     }
     const onepass_v = f.onepassVerifyRows();
     if (onepass_v > 0) {
-        if (!(@hasDecl(Base, "serves_bidirectional") and Base.serves_bidirectional)) return error.BidirectionalUnsupported;
+        if (!(@hasDecl(Base, "serves_onepass") and Base.serves_onepass)) return error.OnePassUnsupported;
         if (slots != 1 or f.mode != .verify or bidirectional or onepass_v >= f.rows) return error.OnePassInvalidShape;
     }
     var g = Graph.init(m.a, m.s);

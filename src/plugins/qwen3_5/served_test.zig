@@ -1400,55 +1400,82 @@ test "qwen3_5 served: a folded prompt tail's checkpoint restores, and the next t
     try testing.expectEqualSlices(u32, &want, &got);
 }
 
+const SoloSpecTestPack = struct {
+    adir: testing.TmpDir,
+    mtmp: testing.TmpDir,
+    abuf: [512]u8 = undefined,
+    adapter_dir_len: usize = 0,
+    cfg: model.ModelConfig = undefined,
+    xfm: Transformer = undefined,
+
+    fn open(self: *SoloSpecTestPack, seed: u64) !void {
+        const a = testing.allocator;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const solospec_mod = @import("../../engines/mlx/spec/solospec/solospec.zig");
+        self.adir = testing.tmpDir(.{});
+        errdefer self.adir.cleanup();
+        self.mtmp = testing.tmpDir(.{});
+        errdefer self.mtmp.cleanup();
+        self.adapter_dir_len = try self.adir.dir.realPath(io, &self.abuf);
+        const adapter_dir = self.abuf[0..self.adapter_dir_len];
+
+        var targets: std.ArrayList(LoraTarget) = .empty;
+        defer targets.deinit(a);
+        var names: std.ArrayList(u8) = .empty;
+        defer names.deinit(a);
+        try names.ensureTotalCapacity(a, 4096);
+        {
+            var p: Pair = undefined;
+            try openPack(&p, false, true, 8, 0x5e08, pack.config(false, true, 8));
+            defer p.close();
+            try loraTargets(@ptrCast(@alignCast(p.xfm.plugin.?.model)), &targets, &names);
+        }
+        try writeAdapter(adapter_dir, targets.items, false, seed);
+
+        var pk = fixture.Pack.init(0x5e08);
+        defer pk.deinit();
+        try pack.writePack(&pk, false, true, 8);
+        var mbuf: [512]u8 = undefined;
+        const mdir = mbuf[0..try self.mtmp.dir.realPath(io, &mbuf)];
+        try pk.save(mdir);
+
+        lora.setDraftAdapter(mdir, solospec_mod.SOLOSPEC_ADAPTER_ID, adapter_dir);
+        defer lora.clearDraftAdapter();
+        const json = pack.config(false, true, 8);
+        const b = try a.create(plugin_config.Binding);
+        b.* = .{ .table = &qwen3_5.table };
+        const mem: sdk.fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = json }} };
+        const pd = mem.packDir();
+        try testing.expect(qwen3_5.table.parse(&pd, abi.Str.of(json), .{}, null, false, &b.parsed).isOk());
+        self.cfg = try model.parseConfigFromJson(a, json);
+        self.cfg.plugin = b;
+        errdefer self.cfg.deinit(a);
+        self.xfm = try driver.load(io, a, &self.cfg, mdir, fixture.stream());
+    }
+
+    fn adapterDir(self: *const SoloSpecTestPack) []const u8 {
+        return self.abuf[0..self.adapter_dir_len];
+    }
+
+    fn deinit(self: *SoloSpecTestPack) void {
+        self.xfm.deinit();
+        self.cfg.deinit(testing.allocator);
+        self.mtmp.cleanup();
+        self.adir.cleanup();
+    }
+};
+
 // Bar: one-pass SoloSpec forward `[V | D]` leaves verify rows `[0..V)` bit-identical to bare
 // V-row tree verify, activates LoRA on D rows `[V..V+D)`, and leaks zero D rows into KV or GDN.
 test "qwen3_5 served: SoloSpec one-pass forward is bit-exact on V rows and leaks zero D into KV or GDN" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const solospec_mod = @import("../../engines/mlx/spec/solospec/solospec.zig");
     const a = testing.allocator;
-    const io = std.Io.Threaded.global_single_threaded.io();
 
-    var adir = testing.tmpDir(.{});
-    defer adir.cleanup();
-    var abuf: [512]u8 = undefined;
-    const adapter_dir = abuf[0..try adir.dir.realPath(io, &abuf)];
-    defer lora.clearDraftAdapter();
-
-    var targets: std.ArrayList(LoraTarget) = .empty;
-    defer targets.deinit(a);
-    var names: std.ArrayList(u8) = .empty;
-    defer names.deinit(a);
-    try names.ensureTotalCapacity(a, 4096);
-    {
-        var p: Pair = undefined;
-        try openPack(&p, false, true, 8, 0x5e08, pack.config(false, true, 8));
-        defer p.close();
-        try loraTargets(@ptrCast(@alignCast(p.xfm.plugin.?.model)), &targets, &names);
-    }
-    try writeAdapter(adapter_dir, targets.items, false, 31);
-
-    var pk = fixture.Pack.init(0x5e08);
-    defer pk.deinit();
-    try pack.writePack(&pk, false, true, 8);
-    var mtmp = testing.tmpDir(.{});
-    defer mtmp.cleanup();
-    var mbuf: [512]u8 = undefined;
-    const mdir = mbuf[0..try mtmp.dir.realPath(io, &mbuf)];
-    try pk.save(mdir);
-
-    lora.setDraftAdapter(mdir, solospec_mod.SOLOSPEC_ADAPTER_ID, adapter_dir);
-    const json = pack.config(false, true, 8);
-    const b = try a.create(plugin_config.Binding);
-    b.* = .{ .table = &qwen3_5.table };
-    const mem: sdk.fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = json }} };
-    const pd = mem.packDir();
-    try testing.expect(qwen3_5.table.parse(&pd, abi.Str.of(json), .{}, null, false, &b.parsed).isOk());
-    var cfg = try model.parseConfigFromJson(a, json);
-    cfg.plugin = b;
-    defer cfg.deinit(a);
-    var xfm = try driver.load(io, a, &cfg, mdir, fixture.stream());
-    defer xfm.deinit();
-    lora.clearDraftAdapter();
+    var tp: SoloSpecTestPack = undefined;
+    try tp.open(31);
+    defer tp.deinit();
+    const xfm = &tp.xfm;
 
     xfm.config.dflash_bound = true;
     try testing.expect(xfm.config.rowExactDecode());
@@ -1575,54 +1602,18 @@ test "qwen3_5 served: SoloSpec one-pass schedule matches serial greedy and keyed
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
 
-    var adir = testing.tmpDir(.{});
-    defer adir.cleanup();
-    var abuf: [512]u8 = undefined;
-    const adapter_dir = abuf[0..try adir.dir.realPath(io, &abuf)];
-    defer lora.clearDraftAdapter();
-
-    var targets: std.ArrayList(LoraTarget) = .empty;
-    defer targets.deinit(a);
-    var names: std.ArrayList(u8) = .empty;
-    defer names.deinit(a);
-    try names.ensureTotalCapacity(a, 4096);
-    {
-        var p: Pair = undefined;
-        try openPack(&p, false, true, 8, 0x5e08, pack.config(false, true, 8));
-        defer p.close();
-        try loraTargets(@ptrCast(@alignCast(p.xfm.plugin.?.model)), &targets, &names);
-    }
-    try writeAdapter(adapter_dir, targets.items, false, 37);
-
-    var pk = fixture.Pack.init(0x5e08);
-    defer pk.deinit();
-    try pack.writePack(&pk, false, true, 8);
-    var mtmp = testing.tmpDir(.{});
-    defer mtmp.cleanup();
-    var mbuf: [512]u8 = undefined;
-    const mdir = mbuf[0..try mtmp.dir.realPath(io, &mbuf)];
-    try pk.save(mdir);
-
-    lora.setDraftAdapter(mdir, solospec_mod.SOLOSPEC_ADAPTER_ID, adapter_dir);
-    const json = pack.config(false, true, 8);
-    const b = try a.create(plugin_config.Binding);
-    b.* = .{ .table = &qwen3_5.table };
-    const mem: sdk.fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = json }} };
-    const pd = mem.packDir();
-    try testing.expect(qwen3_5.table.parse(&pd, abi.Str.of(json), .{}, null, false, &b.parsed).isOk());
-    var cfg = try model.parseConfigFromJson(a, json);
-    cfg.plugin = b;
-    defer cfg.deinit(a);
-    var xfm = try driver.load(io, a, &cfg, mdir, fixture.stream());
-    defer xfm.deinit();
-    lora.clearDraftAdapter();
+    var tp: SoloSpecTestPack = undefined;
+    try tp.open(37);
+    defer tp.deinit();
+    const xfm = &tp.xfm;
+    const adapter_dir = tp.adapterDir();
 
     // 1. Load without manifest.json (two-pass adapter reused in one-pass schedule).
     var ss = try solospec_mod.loadSoloSpec(io, a, xfm.s, adapter_dir);
     defer ss.deinit();
     try testing.expectEqual(solospec_mod.Schedule.two_pass, ss.config.schedule);
     ss.config.schedule = .one_pass;
-    try ss.bindWithMaskId(&xfm, 0);
+    try ss.bindWithMaskId(xfm, 0);
     _ = try xfm.tileLaneWeights();
 
     const prompt = [_]u32{ 5, 9, 13, 17, 21, 25 };
@@ -1633,7 +1624,7 @@ test "qwen3_5 served: SoloSpec one-pass schedule matches serial greedy and keyed
     try xfm.resetCache();
     var serial_toks: [max_toks]u32 = undefined;
     {
-        var gen = try Generator.initWithOptions(io, a, &xfm, &tok, &prompt, max_toks, .{ .temperature = 0.0 }, &.{}, .{});
+        var gen = try Generator.initWithOptions(io, a, xfm, &tok, &prompt, max_toks, .{ .temperature = 0.0 }, &.{}, .{});
         defer gen.deinit(a);
         for (&serial_toks) |*out| out.* = (try gen.next(a)).?;
     }
@@ -1644,7 +1635,7 @@ test "qwen3_5 served: SoloSpec one-pass schedule matches serial greedy and keyed
     defer op_toks.deinit(a);
     var rounds: u64 = 0;
     {
-        var gen = try Generator.initWithOptions(io, a, &xfm, &tok, &prompt, max_toks, .{ .temperature = 0.0 }, &.{}, .{
+        var gen = try Generator.initWithOptions(io, a, xfm, &tok, &prompt, max_toks, .{ .temperature = 0.0 }, &.{}, .{
             .solospec_enabled = true,
             .solospec = &ss,
             .drafter_block_size = 6,
@@ -1666,7 +1657,7 @@ test "qwen3_5 served: SoloSpec one-pass schedule matches serial greedy and keyed
     var ss_mf = try solospec_mod.loadSoloSpec(io, a, xfm.s, adapter_dir);
     defer ss_mf.deinit();
     try testing.expectEqual(solospec_mod.Schedule.one_pass, ss_mf.config.schedule);
-    try ss_mf.bindWithMaskId(&xfm, 0);
+    try ss_mf.bindWithMaskId(xfm, 0);
 
     const sp_sampled: @import("../../engines/mlx/sampling/params.zig").SamplingParams = .{
         .temperature = 0.8,
@@ -1676,7 +1667,7 @@ test "qwen3_5 served: SoloSpec one-pass schedule matches serial greedy and keyed
     try xfm.resetCache();
     var serial_s: [max_toks]u32 = undefined;
     {
-        var gen = try Generator.initWithOptions(io, a, &xfm, &tok, &prompt, max_toks, sp_sampled, &.{}, .{});
+        var gen = try Generator.initWithOptions(io, a, xfm, &tok, &prompt, max_toks, sp_sampled, &.{}, .{});
         defer gen.deinit(a);
         for (&serial_s) |*out| out.* = (try gen.next(a)).?;
     }
@@ -1685,7 +1676,7 @@ test "qwen3_5 served: SoloSpec one-pass schedule matches serial greedy and keyed
     defer op_s.deinit(a);
     var rounds_s: u64 = 0;
     {
-        var gen = try Generator.initWithOptions(io, a, &xfm, &tok, &prompt, max_toks, sp_sampled, &.{}, .{
+        var gen = try Generator.initWithOptions(io, a, xfm, &tok, &prompt, max_toks, sp_sampled, &.{}, .{
             .solospec_enabled = true,
             .solospec = &ss_mf,
             .drafter_block_size = ss_mf.config.block_size,
