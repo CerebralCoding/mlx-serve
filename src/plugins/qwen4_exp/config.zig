@@ -825,6 +825,8 @@ pub fn facts(c: *Config) abi.Parsed {
         .long_ctx = true,
         .moe = c.num_experts > 0,
         .spec_rollback = true,
+        .spec_tree = true,
+        .lora = true,
         .images = c.qwen_vision,
         .video = c.qwen_vision,
         // The launch's GLP vector steers every pass that runs the decoder layers (`glp.zig`).

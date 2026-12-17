@@ -43,6 +43,9 @@ const qkvAttnVerifyKernel = @import("../../../sdk/blocks/attention/kv_quant_attn
 const DenseKVView = @import("../../../sdk/blocks/attention/kv_view.zig").DenseKVView;
 const sdpaForceFused = @import("../../../sdk/blocks/attention/sdpa.zig").sdpaForceFused;
 const splitCausalSdpa = @import("../../../sdk/blocks/attention/sdpa.zig").splitCausalSdpa;
+const row_attn = @import("../../../sdk/blocks/attention/row_attn.zig");
+const lane_attn = @import("../../../sdk/blocks/attention/lane_attn.zig");
+const SpecTree = @import("../../../engines/mlx/forward_ctx.zig").SpecTree;
 
 pub fn gatedFullAttnWith(
     self: *Trunk,
@@ -191,7 +194,7 @@ pub fn gatedFullAttnProjected(
     var k_rope = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(k_rope);
     var fused_qk = false;
-    if (batch == 1 and seq_len == 1 and hd == 128 and ctx.mrope_cos_cur == null and ctx.head_rope_pos.ctx == null and
+    if (batch == 1 and seq_len == 1 and hd == 128 and ctx.tree == null and ctx.mrope_cos_cur == null and ctx.head_rope_pos.ctx == null and
         fa.q_norm.ctx != null and fa.k_norm.ctx != null and
         self.rms_eps_arr.ctx != null and qkNormRopeFusedEnabled())
     blk: {
@@ -220,7 +223,22 @@ pub fn gatedFullAttnProjected(
         // The kernel has no mscale slot: YaRN's factor is uniform across the
         // rotated slice, so folding it into the angle rows scales exactly the
         // rotation and nothing else (the pass-through dims never appear).
-        const angles = self.qkAngleRowsFor(rope_family, rope_dims, rope_base, rope_freqs, eff_off, seq_len, rope_mscale, 1.0) catch break :blk;
+        const tree_rows: ?c_int = if (ctx.tree) |t| t.attn.max_depth + 1 else null;
+        const base_angles = self.qkAngleRowsFor(rope_family, rope_dims, rope_base, rope_freqs, eff_off, tree_rows orelse seq_len, rope_mscale, 1.0) catch break :blk;
+        var tree_angles = mlx.mlx_array{ .ctx = null };
+        defer if (tree_angles.ctx != null) {
+            _ = mlx.mlx_array_free(tree_angles);
+        };
+        const angles = if (ctx.tree) |t| t_blk: {
+            var a2 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(a2);
+            try mlx.check(mlx.mlx_reshape(&a2, base_angles, &[_]c_int{ tree_rows.?, rope_dims }, 2, self.s));
+            var taken = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(taken);
+            try mlx.check(mlx.mlx_take_axis(&taken, a2, t.attn.depth, 0, self.s));
+            try mlx.check(mlx.mlx_reshape(&tree_angles, taken, &[_]c_int{seq_len * rope_dims}, 1, self.s));
+            break :t_blk tree_angles;
+        } else base_angles;
         const none_v = mlx.mlx_array{ .ctx = null };
         const pair = (fusedQkNormRope256(self.s, queries, k_r, none_v, fa.q_norm, fa.k_norm, none_v, angles, self.rms_eps_arr, h_count, kv_h, seq_len, rope_dims) catch null) orelse break :blk;
         _ = mlx.mlx_array_free(q_rope);
@@ -267,6 +285,13 @@ pub fn gatedFullAttnProjected(
             // folded each slot's M-RoPE delta into it.
             try mlx.check(mlx.mlx_fast_rope_dynamic(&q_rope, q_t, rope_dims, false, rope_base, 1.0, off_arr, rope_freqs, self.s));
             try mlx.check(mlx.mlx_fast_rope_dynamic(&k_rope, k_t, rope_dims, false, rope_base, 1.0, off_arr, rope_freqs, self.s));
+            if (use_yarn) try self.yarnScaleQK(&q_rope, &k_rope);
+        } else if (ctx.tree) |t| {
+            const eff_offset: c_int = offset + (if (ctx.mrope_pos != null) ctx.mrope_delta else 0);
+            _ = mlx.mlx_array_free(q_rope);
+            _ = mlx.mlx_array_free(k_rope);
+            q_rope = try self.ropeAtTreePositions(q_t, rope_dims, rope_base, rope_freqs, eff_offset, t.attn.depth);
+            k_rope = try self.ropeAtTreePositions(k_t, rope_dims, rope_base, rope_freqs, eff_offset, t.attn.depth);
             if (use_yarn) try self.yarnScaleQK(&q_rope, &k_rope);
         } else {
             const eff_offset: c_int = offset + (if (ctx.mrope_pos != null) ctx.mrope_delta else 0);
@@ -377,7 +402,33 @@ pub fn gatedFullAttnProjected(
     // (kernel-or-DENSE — a declined kernel falls to the arms below).
     const sel_mode_moe: []const u8 = if (is_prefill) "causal" else "";
     var kv_fused_done = false;
-    if (ctx.qsa_blocks.ctx != null or ctx.qsa_mask.ctx != null) {
+    if (ctx.tree) |t| {
+        if (ctx.qsa_mask.ctx != null) {
+            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, full_k, full_v, attn_scale, "array", ctx.qsa_mask, .{ .ctx = null }, false, self.s));
+        } else {
+            var tree_done = false;
+            if (seq_len <= row_attn.MAX_ROWS) {
+                if (naxAvailable() and try lane_attn.sdpa(&attn_out, q_rope, full_k, full_v, attn_scale, t.attn, self.s)) {
+                    tree_done = true;
+                } else if (try row_attn.sdpa(&attn_out, q_rope, full_k, full_v, attn_scale, t.attn, self.s)) {
+                    tree_done = true;
+                }
+            }
+            if (!tree_done) {
+                const tree_mask = try buildTreeAttnMask(self.allocator, self.s, offset, seq_len, t);
+                defer _ = mlx.mlx_array_free(tree_mask);
+                try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, full_k, full_v, attn_scale, "array", tree_mask, .{ .ctx = null }, false, self.s));
+            }
+        }
+        kv_fused_done = true;
+    } else if (ctx.bidirectional) {
+        if (ctx.qsa_mask.ctx != null) {
+            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, full_k, full_v, attn_scale, "array", ctx.qsa_mask, .{ .ctx = null }, false, self.s));
+        } else {
+            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, full_k, full_v, attn_scale, "", none_mask, .{ .ctx = null }, false, self.s));
+        }
+        kv_fused_done = true;
+    } else if (ctx.qsa_blocks.ctx != null or ctx.qsa_mask.ctx != null) {
         // qwen4_exp QSA: the indexer already chose the visible blocks
         // (causal folded in). Prefill gathers them by index; decode/
         // verify widths (and a declined gather) run under the bool mask.
@@ -999,6 +1050,65 @@ pub fn ropeAtPositions(self: *Trunk, x: mlx.mlx_array, rope_dims: c_int, theta: 
     defer _ = mlx.mlx_array_free(cs.cos);
     defer _ = mlx.mlx_array_free(cs.sin);
     return self.ropeApplyCosSin(x, rope_dims, cs.cos, cs.sin);
+}
+
+/// Partial neox RoPE of `x [1, H, W, D]` at per-row positions `eff_offset + depth[r]`.
+/// Transposes `[1, H, W, D] <-> [W, H, 1, D]` so `mlx_fast_rope_dynamic` runs the same kernel as serial decode.
+pub fn ropeAtTreePositions(
+    self: *Trunk,
+    x: mlx.mlx_array,
+    rope_dims: c_int,
+    rope_base: mlx.mlx_optional_float,
+    rope_freqs: mlx.mlx_array,
+    eff_offset: c_int,
+    depth: mlx.mlx_array,
+) !mlx.mlx_array {
+    const swap_bw = [_]c_int{ 2, 1, 0, 3 };
+    var xt = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(xt);
+    try mlx.check(mlx.mlx_transpose_axes(&xt, x, &swap_bw, 4, self.s));
+    var xc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(xc);
+    try mlx.check(mlx.mlx_contiguous(&xc, xt, false, self.s));
+    const off_s = mlx.mlx_array_new_int(eff_offset);
+    defer _ = mlx.mlx_array_free(off_s);
+    var pos = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pos);
+    try mlx.check(mlx.mlx_add(&pos, depth, off_s, self.s));
+    var roped = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(roped);
+    try mlx.check(mlx.mlx_fast_rope_dynamic(&roped, xc, rope_dims, false, rope_base, 1.0, pos, rope_freqs, self.s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_transpose_axes(&out, roped, &swap_bw, 4, self.s));
+    return out;
+}
+
+/// Dense `[1, 1, W, offset + W]` bool mask for tree attention when `lane_attn`/`row_attn` decline.
+fn buildTreeAttnMask(allocator: std.mem.Allocator, s: mlx.mlx_stream, offset: c_int, seq_len: c_int, tree: *const SpecTree) !mlx.mlx_array {
+    _ = s;
+    const w: usize = @intCast(seq_len);
+    const p: usize = @intCast(offset);
+    const kv: usize = p + w;
+    try mlx.check(mlx.mlx_array_eval(tree.attn.depth));
+    try mlx.check(mlx.mlx_array_eval(tree.attn.path));
+    const depth_data = mlx.mlx_array_data_int32(tree.attn.depth) orelse return error.SpecTreeUnsupported;
+    const path_data = mlx.mlx_array_data_int32(tree.attn.path) orelse return error.SpecTreeUnsupported;
+    const stride: usize = @intCast(tree.attn.max_depth + 1);
+    const mask = try allocator.alloc(bool, w * kv);
+    defer allocator.free(mask);
+    @memset(mask, false);
+    for (0..w) |r| {
+        const row = mask[r * kv .. (r + 1) * kv];
+        @memset(row[0..p], true);
+        const d: usize = @intCast(depth_data[r]);
+        for (0..d + 1) |j| {
+            const col: usize = @intCast(path_data[r * stride + j]);
+            row[p + col] = true;
+        }
+    }
+    const shape = [_]c_int{ 1, 1, seq_len, offset + seq_len };
+    return mlx.mlx_array_new_data(mask.ptr, &shape, 4, .bool_);
 }
 
 test "batchedAttnUsesPerSlot: NAX hd=256 engages per-slot below 1024 and non-NAX keeps 1024 floor" {

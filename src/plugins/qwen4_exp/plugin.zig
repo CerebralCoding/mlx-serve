@@ -15,6 +15,9 @@ const device = @import("../../mlx/device.zig");
 const engine_cache_ops = @import("../../engines/mlx/kv/cache_ops.zig");
 const ForwardCtx = @import("../../engines/mlx/forward_ctx.zig").ForwardCtx;
 const CaptureLayers = @import("../../engines/mlx/forward_ctx.zig").CaptureLayers;
+const SpecTree = @import("../../engines/mlx/forward_ctx.zig").SpecTree;
+const lora_sdk = @import("../../sdk/weights/lora.zig");
+const qwen4_lora = @import("lora.zig");
 const KVCache = @import("../../engines/mlx/kv/cache.zig").KVCache;
 const SSMCacheEntry = @import("../../engines/mlx/ssm/entry.zig").SSMCacheEntry;
 const nextSsmMemberGen = @import("../../engines/mlx/ssm/group.zig").nextSsmMemberGen;
@@ -178,6 +181,8 @@ pub const Model = struct {
     split: BufferSplit = .{},
     own: std.ArrayList(OwnSlot) = .empty,
     recs: std.AutoHashMapUnmanaged(u32, Rec) = .empty,
+    launch_lora: ?qwen4_lora.Adapter = null,
+    draft_lora: ?qwen4_lora.Adapter = null,
     meter_buf: [192]u8 = undefined,
 
     fn rec(m: *Model, id: u32) !*Rec {
@@ -290,6 +295,17 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     m.trunk.prepare();
     m.split = BufferSplit.of(ctx.host, command_buffer_mb);
     if (armed) |a| try m.trunk.armGlp(a);
+    errdefer {
+        m.trunk.lora_base = null;
+        m.trunk.lora_active = null;
+        if (m.launch_lora) |*ad| ad.deinit(gpa);
+        if (m.draft_lora) |*ad| ad.deinit(gpa);
+    }
+    m.launch_lora = try qwen4_lora.attachLaunch(gpa, &m.trunk, ctx.model_dir.slice(), m.trunk.s);
+    if (m.launch_lora) |*ad| m.trunk.lora_base = ad;
+    if (lora_sdk.draftAdapterFor(ctx.model_dir.slice())) |da| {
+        m.draft_lora = try qwen4_lora.attachDraft(gpa, &m.trunk, da, m.trunk.s);
+    }
     return m;
 }
 
@@ -302,6 +318,10 @@ fn unload(mp: *anyopaque) callconv(.c) void {
     m.recs.deinit(gpa);
     for (m.own.items) |*o| o.deinit(&m.trunk);
     m.own.deinit(gpa);
+    m.trunk.lora_base = null;
+    m.trunk.lora_active = null;
+    if (m.launch_lora) |*ad| ad.deinit(gpa);
+    if (m.draft_lora) |*ad| ad.deinit(gpa);
     m.trunk.deinit();
     m.scratch.deinit();
     m.weights.deinit();
@@ -352,6 +372,11 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     // Pooled QSA keys rope at block starts off the slot's whole M-RoPE table, which only the engine's context carries.
     if (f.mrope.ctx != null and engineCtx().* == null) return Verdict.refuse(.unsupported, "qwen4_exp: M-RoPE needs the slot's position table");
     if (f.rows == 0) return Verdict.refuse(.failed, "qwen4_exp: a forward of no rows");
+    const adapter_id = if (f.size >= @offsetOf(abi.Forward, "adapter_id") + @sizeOf(u64)) f.adapter_id else 0;
+    const active_rt = adapter_id != 0 and m.draft_lora != null and m.draft_lora.?.id == adapter_id;
+    if (adapter_id != 0 and !active_rt) return Verdict.refuse(.unsupported, "qwen4_exp: unknown adapter_id");
+    m.trunk.lora_active = if (active_rt) &m.draft_lora.? else null;
+    defer m.trunk.lora_active = null;
     const slots = @max(f.positions.len, 1);
     if (f.mode != .batched_rows and slots != 1) return Verdict.refuse(.unsupported, "qwen4_exp: one slot's rows at a time outside batched rows");
     if (f.ids.ctx == null) for (f.tokens.slice()) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "qwen4_exp: token id past the vocabulary");
@@ -365,6 +390,8 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
         return switch (e) {
             error.PositionDoesNotFollow => Verdict.refuse(.failed, "qwen4_exp: the position does not follow the slot's state"),
             error.SlotWithoutSsmEntries => Verdict.refuse(.failed, "qwen4_exp: the engine slot carries no recurrent entries"),
+            error.BidirectionalNeedsWholePrompt => Verdict.refuse(.unsupported, "qwen4_exp: bidirectional prefill requires position 0"),
+            error.SpecTreeUnsupported => Verdict.refuse(.unsupported, "qwen4_exp: draft tree unsupported"),
             else => Verdict.refuse(.failed, "qwen4_exp: the forward failed"),
         };
     };
@@ -409,25 +436,41 @@ fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     const ec = engineCtx().*;
     const on_table = if (ec) |e| e.mrope_pos != null else false;
     if (on_table) offset = ec.?.moe_seq_offset.*;
+    const bidirectional = f.size >= @offsetOf(abi.Forward, "bidirectional") + @sizeOf(bool) and f.bidirectional;
+    if (bidirectional and f.mode != .verify and offset > 0) return error.BidirectionalNeedsWholePrompt;
+    const has_tree = f.size >= @offsetOf(abi.Forward, "tree") + @sizeOf(abi.Tree) and f.tree.table.ctx != null;
+    if (bidirectional and has_tree) return error.SpecTreeUnsupported;
+    const spec_tree: SpecTree = if (has_tree) .{
+        .parents = .{ .ctx = f.tree.table.ctx },
+        .attn = .{
+            .depth = .{ .ctx = f.tree.depth.ctx },
+            .path = .{ .ctx = f.tree.path.ctx },
+            .max_depth = f.tree.max_depth,
+        },
+    } else undefined;
+    const has_embeds = f.size >= @offsetOf(abi.Forward, "embeds") + @sizeOf(abi.Array) and f.embeds.ctx != null;
     // A verify leaves each recurrent row's state for the partial-accept rollback; the stream is the head's input.
     var ctx: ForwardCtx = .{
         .cache = sc.kv,
         .moe_seq_offset = &offset,
         .ssm_entries = sc.ssm,
         .capture_hidden = null,
+        .step_embeds = if (has_embeds) Array{ .ctx = f.embeds.ctx } else null,
         .capture_hidden_all = if (f.want_hidden and f.logits != .none) &hidden else null,
         .capture_layers = if (cap_ids.len > 0) &cl else null,
-        .capture_ssm_seq = f.mode == .verify,
+        .capture_ssm_seq = f.mode == .verify and !bidirectional,
+        .tree = if (has_tree) &spec_tree else null,
         .vision_embeddings = if (f.media.ctx != null) Array{ .ctx = f.media.ctx } else null,
         .vision_splice_offset = f.media_offset,
         .mrope_pos = if (on_table) ec.?.mrope_pos else null,
         .mrope_total = if (on_table) ec.?.mrope_total else 0,
         .mrope_delta = if (on_table) ec.?.mrope_delta else 0,
-        .spec_verify = f.mode == .verify,
+        .spec_verify = f.mode == .verify and !bidirectional,
         .kv_attn_fused = sc.packed_reads,
         .skip_lm_head = f.logits == .none,
         .ple_defer = f.defer_host,
         .ple_pending = r.pending,
+        .bidirectional = bidirectional,
     };
     r.pending = null;
     defer {
@@ -707,6 +750,8 @@ test {
     _ = @import("proof_test.zig");
     _ = @import("contract.zig");
     _ = @import("served_test.zig");
+    _ = @import("solospec_test.zig");
+    _ = @import("lora.zig");
     _ = @import("glp.zig");
     _ = @import("oracle_test.zig");
     _ = @import("cost_profile.zig");

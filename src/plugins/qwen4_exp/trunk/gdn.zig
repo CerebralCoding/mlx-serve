@@ -6,6 +6,8 @@
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
+const ops = @import("../../../mlx/ops.zig");
+const SpecTree = @import("../../../engines/mlx/forward_ctx.zig").SpecTree;
 const naxAvailable = @import("../../../mlx/device.zig").naxAvailable;
 const env = @import("../../../env.zig");
 const log = @import("../../../sdk/util/log.zig");
@@ -65,6 +67,253 @@ pub fn gatedDeltaNet(
     is_prefill: bool,
 ) !mlx.mlx_array {
     return self.gatedDeltaNetProjected(x, la, ssm, layer_idx, batch, seq_len, is_prefill, null, false);
+}
+
+/// Tree-verify GatedDeltaNet: each tree row runs conv1d and delta recurrence along its own ancestors.
+/// Uses `gdn_decode.recurTree` when the Metal kernel covers the geometry (`dk == 128, dv == 128`);
+/// otherwise runs the exact composed recurrence and captures `spec_state_seq` + `spec_conv_input`.
+pub fn gatedDeltaNetTree(
+    self: *Trunk,
+    x: mlx.mlx_array,
+    la: *const LinearAttnWeights,
+    ssm: *SSMCacheEntry,
+    layer_idx: usize,
+    batch: c_int,
+    seq_len: c_int,
+    tree: *const SpecTree,
+) !mlx.mlx_array {
+    _ = layer_idx;
+    if (batch != 1 or seq_len < 1 or !ssm.initialized or ssm.ssm_state.ctx == null) return error.SpecTreeUnsupported;
+    const cfg = &self.config;
+    const num_k_heads: c_int = @intCast(cfg.linear_num_key_heads);
+    const num_v_heads: c_int = @intCast(cfg.linear_num_value_heads);
+    const dk: c_int = @intCast(cfg.linear_key_head_dim);
+    const dv: c_int = @intCast(cfg.linear_value_head_dim);
+    const key_dim: c_int = dk * num_k_heads;
+    const value_dim: c_int = dv * num_v_heads;
+    const conv_dim: c_int = key_dim * 2 + value_dim;
+    const kernel: c_int = @intCast(cfg.linear_conv_kernel_dim);
+    if (kernel != 4 or la.combined_proj) return error.SpecTreeUnsupported;
+
+    var qkv: mlx.mlx_array = .{ .ctx = null };
+    var z_proj: mlx.mlx_array = .{ .ctx = null };
+    var a_proj: mlx.mlx_array = .{ .ctx = null };
+    var b_proj: mlx.mlx_array = .{ .ctx = null };
+    var in_all: mlx.mlx_array = .{ .ctx = null };
+    defer if (qkv.ctx != null) {
+        _ = mlx.mlx_array_free(qkv);
+    };
+    defer if (z_proj.ctx != null) {
+        _ = mlx.mlx_array_free(z_proj);
+    };
+    defer if (a_proj.ctx != null) {
+        _ = mlx.mlx_array_free(a_proj);
+    };
+    defer if (b_proj.ctx != null) {
+        _ = mlx.mlx_array_free(b_proj);
+    };
+    defer if (in_all.ctx != null) {
+        _ = mlx.mlx_array_free(in_all);
+    };
+
+    if (la.in.w.ctx != null and self.rowGroupServes(seq_len)) {
+        in_all = try self.qmatmul(x, la.in.w, la.in.s, la.in.b);
+        qkv = mlx.mlx_array_new();
+        z_proj = mlx.mlx_array_new();
+        a_proj = mlx.mlx_array_new();
+        b_proj = mlx.mlx_array_new();
+        try la.in.part(&qkv, in_all, 0, self.s);
+        try la.in.part(&z_proj, in_all, 1, self.s);
+        try la.in.part(&a_proj, in_all, 2, self.s);
+        try la.in.part(&b_proj, in_all, 3, self.s);
+    } else {
+        const proj = try self.gdnProjGpu(x, la);
+        qkv = proj.qkv;
+        z_proj = proj.z;
+        a_proj = try self.qmatmul(x, la.a_w, la.a_s, la.a_b);
+        b_proj = try self.qmatmul(x, la.b_w, la.b_s, la.b_b);
+    }
+
+    if (self.gdn_q_scale == null) {
+        const inv_scale = 1.0 / @as(f32, @floatFromInt(cfg.linear_key_head_dim));
+        const act_dt = mlx.mlx_array_dtype(qkv);
+        self.gdn_q_scale = try scalarOf(inv_scale, act_dt, self.s);
+        self.gdn_k_scale = try scalarOf(@sqrt(inv_scale), act_dt, self.s);
+    }
+    if (self.gdn_eps == null) self.gdn_eps = mlx.mlx_array_new_float(cfg.rms_norm_eps);
+
+    const geo = gdn_decode.Geometry{ .hk = num_k_heads, .hv = num_v_heads, .dk = dk, .dv = dv };
+    const ins = gdn_decode.Inputs{
+        .qkv = qkv,
+        .z = z_proj,
+        .a = a_proj,
+        .b = b_proj,
+        .conv_state = ssm.conv_state,
+        .ssm_state = ssm.ssm_state,
+        .conv_w = la.conv1d_w,
+        .A_log = la.A_log,
+        .dt_bias = la.dt_bias,
+        .q_scale = self.gdn_q_scale.?,
+        .k_scale = self.gdn_k_scale.?,
+        .norm_w = la.norm_w,
+        .eps = self.gdn_eps.?,
+        .signs = .{ .ctx = null },
+    };
+    const joined: ?gdn_decode.Joined = if (in_all.ctx != null) .{
+        .all = in_all,
+        .a_off = la.in.widths[0] + la.in.widths[1],
+        .b_off = la.in.widths[0] + la.in.widths[1] + la.in.widths[2],
+    } else null;
+
+    if (seq_len <= gdn_decode.MAX_SEQ and gdnDecodeRecurEnabled()) {
+        if (try gdn_decode.recurTree(geo, seq_len, ins, joined, tree.parents, self.s)) |r| {
+            defer _ = mlx.mlx_array_free(r.y);
+            var owned_capture = true;
+            errdefer if (owned_capture) {
+                inline for (.{ r.conv_input, r.prework.k, r.prework.v, r.prework.gb }) |a| {
+                    if (a.ctx != null) _ = mlx.mlx_array_free(a);
+                }
+            };
+            const z_src = if (joined) |j| j.all else z_proj;
+            const z_off: c_int = if (joined != null) la.in.widths[0] else 0;
+            const z_stride: c_int = if (joined) |j| mlx.getShape(j.all)[2] else value_dim;
+            const flat = (try gdnNormGateFused(self.s, r.y, z_src, z_off, z_stride, la.norm_w, self.gdn_eps.?, false, num_v_heads, dv, 1, seq_len)) orelse return error.SpecTreeUnsupported;
+            defer _ = mlx.mlx_array_free(flat);
+            var st_in = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(st_in);
+            try mlx.check(mlx.mlx_array_set(&st_in, ssm.ssm_state));
+            const out = try self.qmatmul(flat, la.out_w, la.out_s, la.out_b);
+            if (ssm.spec_state_seq.ctx != null) _ = mlx.mlx_array_free(ssm.spec_state_seq);
+            ssm.spec_state_seq = .{ .ctx = null };
+            if (ssm.spec_conv_input.ctx != null) _ = mlx.mlx_array_free(ssm.spec_conv_input);
+            ssm.spec_conv_input = r.conv_input;
+            if (ssm.spec_state_in.ctx != null) _ = mlx.mlx_array_free(ssm.spec_state_in);
+            ssm.spec_state_in = st_in;
+            inline for (.{ &ssm.spec_prework.k, &ssm.spec_prework.v, &ssm.spec_prework.gb }) |dst| {
+                if (dst.ctx != null) _ = mlx.mlx_array_free(dst.*);
+            }
+            ssm.spec_prework = r.prework;
+            owned_capture = false;
+            return out;
+        }
+    }
+
+    return gdnTreeComposed(self, la, ssm, qkv, z_proj, a_proj, b_proj, tree, num_k_heads, num_v_heads, dk, dv, key_dim, value_dim, conv_dim, seq_len);
+}
+
+fn gdnTreeComposed(
+    self: *Trunk,
+    la: *const LinearAttnWeights,
+    ssm: *SSMCacheEntry,
+    qkv: mlx.mlx_array,
+    z_proj: mlx.mlx_array,
+    a_proj: mlx.mlx_array,
+    b_proj: mlx.mlx_array,
+    tree: *const SpecTree,
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    key_dim: c_int,
+    value_dim: c_int,
+    conv_dim: c_int,
+    seq_len: c_int,
+) !mlx.mlx_array {
+    const wu: usize = @intCast(seq_len);
+    var g = ops.Graph.init(self.allocator, self.s);
+    defer g.deinit();
+
+    // `tree.parents` is `[6 * W]`: `0..W` are parent indices (-1 for root), `W..5*W` are the 4 conv_input tap indices per row.
+    try mlx.check(mlx.mlx_array_eval(tree.parents));
+    const tbl = mlx.mlx_array_data_int32(tree.parents) orelse return error.SpecTreeUnsupported;
+    const parents = tbl[0..wu];
+    const tap_idx = try g.fromSlice(i32, tbl[wu .. 5 * wu], &.{seq_len * 4});
+
+    const conv_input = try g.concat(&.{ ssm.conv_state, qkv }, 1); // [1, 3 + W, conv_dim]
+    const gathered = try g.take(conv_input, tap_idx, 1); // [1, W * 4, conv_dim]
+    const taps = try g.reshape(gathered, &.{ 1, seq_len, 4, conv_dim });
+    // `conv1d_w` is [conv_dim, 4, 1] -> transpose to [1, 1, 4, conv_dim].
+    const cw_t = try g.transpose(try g.reshape(la.conv1d_w, &.{ conv_dim, 4 }), &.{ 1, 0 });
+    const cw4 = try g.reshape(cw_t, &.{ 1, 1, 4, conv_dim });
+    const conv_f32 = try g.sum(try g.mul(try g.astype(taps, .float32), try g.astype(cw4, .float32)), 2, false);
+    const conv_raw = try g.astype(conv_f32, mlx.mlx_array_dtype(qkv)); // [1, W, conv_dim]
+    const conv_act = try g.mul(conv_raw, try g.sigmoid(conv_raw));
+
+    const q_flat = try g.slice(conv_act, &.{ 0, 0, 0 }, &.{ 1, seq_len, key_dim });
+    const k_flat = try g.slice(conv_act, &.{ 0, 0, key_dim }, &.{ 1, seq_len, key_dim * 2 });
+    const v_flat = try g.slice(conv_act, &.{ 0, 0, key_dim * 2 }, &.{ 1, seq_len, key_dim * 2 + value_dim });
+    const q_heads = try g.reshape(q_flat, &.{ 1, seq_len, hk, dk });
+    const k_heads = try g.reshape(k_flat, &.{ 1, seq_len, hk, dk });
+    const v_heads = try g.reshape(v_flat, &.{ 1, seq_len, hv, dv });
+
+    const ones_w = try g.ones(&.{dk}, mlx.mlx_array_dtype(qkv));
+    const q_scaled = try g.mul(try g.rmsNorm(q_heads, ones_w, self.config.gdnQkNormEps()), self.gdn_q_scale.?);
+    const k_scaled = try g.mul(try g.rmsNorm(k_heads, ones_w, self.config.gdnQkNormEps()), self.gdn_k_scale.?);
+
+    const gate = try g.adopt(try self.computeGdnGate(la.A_log, a_proj, la.dt_bias));
+    const beta = try g.sigmoid(b_proj);
+
+    const rep = @divExact(hv, hk);
+    const q_f = if (rep > 1) try g.repeat(try g.astype(q_scaled, .float32), rep, 2) else try g.astype(q_scaled, .float32);
+    const k_f = if (rep > 1) try g.repeat(try g.astype(k_scaled, .float32), rep, 2) else try g.astype(k_scaled, .float32);
+    const v_f = try g.astype(v_heads, .float32);
+    const g_f = try g.astype(gate, .float32);
+    const b_f = try g.astype(beta, .float32);
+    const st_init = try g.astype(ssm.ssm_state, .float32);
+    const st_dt = mlx.mlx_array_dtype(ssm.ssm_state);
+    const out_dt: mlx.mlx_dtype = if (mlx.mlx_array_dtype(q_scaled) == .float16) .float16 else .bfloat16;
+
+    const states_f = try self.allocator.alloc(mlx.mlx_array, wu);
+    defer self.allocator.free(states_f);
+    const states_out = try self.allocator.alloc(mlx.mlx_array, wu);
+    defer self.allocator.free(states_out);
+    const ys = try self.allocator.alloc(mlx.mlx_array, wu);
+    defer self.allocator.free(ys);
+
+    for (0..wu) |r| {
+        const ri: c_int = @intCast(r);
+        const par = parents[r];
+        const prev_st = if (par < 0) st_init else states_f[@intCast(par)];
+        const qc = try g.reshape(try g.sliceAxis(q_f, 1, ri, ri + 1), &.{ 1, hv, dk, 1 });
+        const kc = try g.reshape(try g.sliceAxis(k_f, 1, ri, ri + 1), &.{ 1, hv, dk, 1 });
+        const kr = try g.reshape(kc, &.{ 1, hv, 1, dk });
+        const vc = try g.reshape(try g.sliceAxis(v_f, 1, ri, ri + 1), &.{ 1, hv, dv, 1 });
+        const gt = try g.reshape(try g.sliceAxis(g_f, 1, ri, ri + 1), &.{ 1, hv, 1, 1 });
+        const bt = try g.reshape(try g.sliceAxis(b_f, 1, ri, ri + 1), &.{ 1, hv, 1, 1 });
+
+        const decayed = try g.mul(prev_st, gt);
+        const kv_mem = try g.matmul(decayed, kc);
+        const delta = try g.mul(try g.sub(vc, kv_mem), bt);
+        const st_r = try g.add(decayed, try g.matmul(delta, kr));
+        const yr = try g.reshape(try g.matmul(st_r, qc), &.{ 1, 1, hv, dv });
+
+        states_f[r] = st_r;
+        states_out[r] = try g.reshape(if (st_dt == .float32) st_r else try g.astype(st_r, st_dt), &.{ 1, 1, hv, dv, dk });
+        ys[r] = try g.astype(yr, out_dt);
+    }
+
+    const y_bthd = try g.concat(ys, 1);
+    const state_seq = try g.concat(states_out, 0); // [W, 1, Hv, Dv, Dk]
+    const z_heads = try g.reshape(z_proj, &.{ 1, seq_len, hv, dv });
+    const y_normed = try g.rmsNorm(y_bthd, la.norm_w, self.config.rms_norm_eps);
+    const gated = try g.mul(y_normed, try g.sigmoid(z_heads));
+    const flat = try g.reshape(gated, &.{ 1, seq_len, value_dim });
+    const out = try self.qmatmul(flat, la.out_w, la.out_s, la.out_b);
+
+    // Publish captures only after every fallible op succeeds so error paths cannot double-free.
+    const conv_in_owned = g.escape(conv_input);
+    const st_seq_owned = g.escape(state_seq);
+    inline for (.{ &ssm.spec_prework.k, &ssm.spec_prework.v, &ssm.spec_prework.gb, &ssm.spec_state_in }) |dst| {
+        if (dst.ctx != null) {
+            _ = mlx.mlx_array_free(dst.*);
+            dst.* = .{ .ctx = null };
+        }
+    }
+    if (ssm.spec_conv_input.ctx != null) _ = mlx.mlx_array_free(ssm.spec_conv_input);
+    ssm.spec_conv_input = conv_in_owned;
+    if (ssm.spec_state_seq.ctx != null) _ = mlx.mlx_array_free(ssm.spec_state_seq);
+    ssm.spec_state_seq = st_seq_owned;
+    return out;
 }
 
 /// Takes ownership of supplied projection slices; recurrent state remains per request.

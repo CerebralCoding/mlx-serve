@@ -11,6 +11,7 @@ const prof_mod = @import("../prof.zig");
 const ProfClock = @import("../../../engines/mlx/diag/profile.zig").ProfClock;
 const env = @import("../../../env.zig");
 const ForwardCtx = @import("../../../engines/mlx/forward_ctx.zig").ForwardCtx;
+const SpecTree = @import("../../../engines/mlx/forward_ctx.zig").SpecTree;
 const FullAttnWeights = @import("../../../engines/mlx/layer_weights.zig").FullAttnWeights;
 const SSMCacheEntry = @import("../../../engines/mlx/ssm/entry.zig").SSMCacheEntry;
 const Trunk = @import("../trunk.zig").Trunk;
@@ -803,7 +804,8 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
     if (!qsaEntrySatisfiesForward(entry, offset)) return error.QsaHistoryGap;
     if (env.onCached(&prof_mod.qwen4_no_pooled_env, .QWEN4_NO_POOLED)) return error.QsaPooledRequired;
     const nb_cached: c_int = if (entry.qsa_pooled.ctx != null) mlx.getShape(entry.qsa_pooled)[1] else 0;
-    const nb: c_int = if (scratch_placed) nb_cached else @divTrunc(kv, ratio);
+    const nb_prefix: c_int = @divTrunc(offset, ratio);
+    const nb: c_int = if (scratch_placed) nb_cached else if (ctx.tree != null or ctx.bidirectional) nb_prefix else @divTrunc(kv, ratio);
     if (!scratch_placed and nb > nb_cached) {
         const leftover_n = offset - nb_cached * ratio;
         if (leftover_n < 0) return error.QsaHistoryGap;
@@ -812,10 +814,14 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
         const n_new = nb - nb_cached;
         const need = n_new * ratio;
         const from_k = need - leftover_n;
-        if (from_k < 0 or from_k > seq_len) return error.QsaHistoryGap;
+        if (from_k > seq_len) return error.QsaHistoryGap;
         var kb_flat = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(kb_flat);
-        if (leftover_n == 0) {
+        if (from_k <= 0) {
+            // Committed prefix already holds the unpooled keys (e.g. deferred catchup after tree commit).
+            const ash = mlx.getShape(entry.aux_state);
+            try mlx.check(mlx.mlx_slice(&kb_flat, entry.aux_state, &[_]c_int{ 0, held - leftover_n, 0 }, 3, &[_]c_int{ ash[0], held - leftover_n + need, ash[2] }, 3, &strides3, 3, self.s));
+        } else if (leftover_n == 0) {
             try mlx.check(mlx.mlx_slice(&kb_flat, k_raw, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ batch, need, idx_hd }, 3, &strides3, 3, self.s));
         } else {
             const ash = mlx.getShape(entry.aux_state);
@@ -841,12 +847,23 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
         try self.qsaAppendPooled(entry, new3, nb_cached);
     }
 
-    if (!scratch_placed) try self.qsaAppendKeys(entry, k_raw, offset);
+    if (ctx.tree != null) {
+        // Tree verify leaves QSA history at `offset` and captures raw tree keys for tree-path commit.
+        if (entry.spec_conv_input.ctx != null) _ = mlx.mlx_array_free(entry.spec_conv_input);
+        entry.spec_conv_input = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&entry.spec_conv_input, k_raw));
+    } else if (!scratch_placed and !ctx.bidirectional) {
+        try self.qsaAppendKeys(entry, k_raw, offset);
+    }
     var keys = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(keys);
-    try mlx.check(mlx.mlx_array_set(&keys, entry.aux_state));
+    if (entry.aux_state.ctx != null) try mlx.check(mlx.mlx_array_set(&keys, entry.aux_state));
 
-    if (kv <= budget + ratio - 1) return mlx.mlx_array_new();
+    if (ctx.tree) |t| {
+        if (offset + t.attn.max_depth + 1 <= budget + ratio - 1) return mlx.mlx_array_new();
+    } else if (kv <= budget + ratio - 1) {
+        return mlx.mlx_array_new();
+    }
     std.debug.assert(batch == 1);
     if (!Trunk.qsa_engaged_logged) {
         Trunk.qsa_engaged_logged = true;
@@ -888,10 +905,20 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
         const freqs: mlx.mlx_array = if (use_yarn) self.rope_freqs_yarn.? else .{ .ctx = null };
         if (ctx.head_rope_pos.ctx != null) {
             try mlx.check(mlx.mlx_fast_rope_dynamic(&q_rope, qt, rope_dims, false, .{ .value = cfg.rope_theta, .has_value = !use_yarn }, 1.0, ctx.head_rope_pos, freqs, self.s));
+        } else if (ctx.tree) |t| {
+            _ = mlx.mlx_array_free(q_rope);
+            q_rope = try self.ropeAtTreePositions(qt, rope_dims, .{ .value = cfg.rope_theta, .has_value = !use_yarn }, freqs, eff_off, t.attn.depth);
         } else {
             try mlx.check(mlx.mlx_fast_rope(&q_rope, qt, rope_dims, false, .{ .value = cfg.rope_theta, .has_value = !use_yarn }, 1.0, eff_off, freqs, self.s));
         }
         if (use_yarn) try self.yarnScaleRotated(&q_rope, rope_dims);
+    }
+
+    if (ctx.tree) |t| {
+        return qsaTreeMask(self, ctx, q_rope, k_raw, fa, entry, offset, pos_base, seq_len, nb_prefix, ratio, budget, block_topk, rope_dims, t);
+    }
+    if (ctx.bidirectional) {
+        return qsaBidirectionalMask(self, q_rope, entry, seq_len, kv, nb_prefix, ratio, block_topk, idx_hd);
     }
 
     // Pooled block keys: mean of leftover + this chunk, already appended above.
@@ -1000,6 +1027,243 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
 
     try self.qsa_consts.ensure(self.s, nb, ratio);
     return qsaSelectMaskOps(self.allocator, self.s, scores, vis3, self.qsa_consts.tie_bias, offset, seq_len, kv, nb, ratio, block_topk, batch);
+}
+
+/// `[1, 1, S, kv]` bool QSA mask for a bidirectional block `[offset .. kv)` over a cached prefix:
+/// every row attends to its top-k complete prefix blocks, the prefix tail, and the whole block.
+fn qsaBidirectionalMask(
+    self: *Trunk,
+    q_rope: mlx.mlx_array,
+    entry: *SSMCacheEntry,
+    seq_len: c_int,
+    kv: c_int,
+    nb_prefix: c_int,
+    ratio: c_int,
+    block_topk: c_int,
+    idx_hd: c_int,
+) !mlx.mlx_array {
+    if (nb_prefix <= block_topk) return mlx.mlx_array_new();
+    const s = self.s;
+    const fused = qsaScoreFusedEligibleFrom(q_rope, entry.qsa_pooled) and
+        qsaPooledRowContiguous(entry.qsa_pooled) and mlx.streamIsGpu(s);
+    const k32 = try self.qsaScoreOperand(entry, 1, nb_prefix, idx_hd, fused);
+    const scores = try qsaScoreSheet(s, q_rope, entry.qsa_pooled, k32, fused);
+    defer _ = mlx.mlx_array_free(scores);
+
+    var top_idx = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(top_idx);
+    var have_exact = false;
+    {
+        const bounds_host = try self.allocator.alloc(i32, @intCast(seq_len));
+        defer self.allocator.free(bounds_host);
+        @memset(bounds_host, nb_prefix);
+        const bounds = mlx.mlx_array_new_data(bounds_host.ptr, &[_]c_int{seq_len}, 1, .int32);
+        defer _ = mlx.mlx_array_free(bounds);
+        if (qsaSelectTopBlocks(s, scores, bounds, block_topk) catch null) |picks| {
+            _ = mlx.mlx_array_free(top_idx);
+            top_idx = picks;
+            have_exact = true;
+        }
+    }
+    if (!have_exact) {
+        try self.qsa_consts.ensure(s, nb_prefix, ratio);
+        const part = try qsaTopBlocksOps(s, scores, .{ .ctx = null }, self.qsa_consts.tie_bias, nb_prefix, block_topk);
+        defer _ = mlx.mlx_array_free(part);
+        const strides3 = [_]c_int{ 1, 1, 1 };
+        try mlx.check(mlx.mlx_slice(&top_idx, part, &[_]c_int{ 0, 0, nb_prefix - block_topk }, 3, &[_]c_int{ 1, seq_len, nb_prefix }, 3, &strides3, 3, s));
+    }
+    var falses = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(falses);
+    try mlx.check(mlx.mlx_zeros(&falses, &[_]c_int{ 1, seq_len, nb_prefix }, 3, .bool_, s));
+    const true_v = mlx.mlx_array_new_bool(true);
+    defer _ = mlx.mlx_array_free(true_v);
+    var blk_sel = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(blk_sel);
+    try mlx.check(mlx.mlx_put_along_axis(&blk_sel, falses, top_idx, true_v, -1, s));
+
+    var sel4 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sel4);
+    try mlx.check(mlx.mlx_expand_dims(&sel4, blk_sel, -1, s));
+    var sel_b = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sel_b);
+    try mlx.check(mlx.mlx_broadcast_to(&sel_b, sel4, &[_]c_int{ 1, seq_len, nb_prefix, ratio }, 4, s));
+    var sel_tok = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sel_tok);
+    try mlx.check(mlx.mlx_reshape(&sel_tok, sel_b, &[_]c_int{ 1, seq_len, nb_prefix * ratio }, 3, s));
+
+    var tail_ones = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(tail_ones);
+    try mlx.check(mlx.mlx_ones(&tail_ones, &[_]c_int{ 1, seq_len, kv - nb_prefix * ratio }, 3, .bool_, s));
+    const parts = [_]mlx.mlx_array{ sel_tok, tail_ones };
+    const vec = mlx.mlx_vector_array_new_data(&parts, 2);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var full = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(full);
+    try mlx.check(mlx.mlx_concatenate_axis(&full, vec, 2, s));
+    var mask = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(mask);
+    try mlx.check(mlx.mlx_reshape(&mask, full, &[_]c_int{ 1, 1, seq_len, kv }, 4, s));
+    return mask;
+}
+
+/// `[1, 1, W, offset + W]` bool QSA mask for draft-tree verification: every row `r` selects
+/// its top-k blocks over its own causal ancestor path (including blocks crossing `offset`).
+fn qsaTreeMask(
+    self: *Trunk,
+    ctx: *ForwardCtx,
+    q_rope: mlx.mlx_array,
+    k_raw: mlx.mlx_array,
+    fa: *const FullAttnWeights,
+    entry: *SSMCacheEntry,
+    offset: c_int,
+    pos_base: c_int,
+    seq_len: c_int,
+    nb_prefix: c_int,
+    ratio: c_int,
+    budget: c_int,
+    block_topk: c_int,
+    rope_dims: c_int,
+    tree: *const SpecTree,
+) !mlx.mlx_array {
+    const s = self.s;
+    const n_idx: c_int = @intCast(self.config.indexer_n_heads);
+    const idx_hd: c_int = @intCast(self.config.indexer_head_dim);
+    try mlx.check(mlx.mlx_array_eval(tree.attn.depth));
+    try mlx.check(mlx.mlx_array_eval(tree.attn.path));
+    const depth_data = mlx.mlx_array_data_int32(tree.attn.depth) orelse return error.SpecTreeUnsupported;
+    const path_data = mlx.mlx_array_data_int32(tree.attn.path) orelse return error.SpecTreeUnsupported;
+    const stride: usize = @intCast(tree.attn.max_depth + 1);
+    const w: usize = @intCast(seq_len);
+    const p: usize = @intCast(offset);
+    const kv: usize = p + w;
+    const ratio_u: usize = @intCast(ratio);
+    const strides3 = [_]c_int{ 1, 1, 1 };
+    const strides4 = [_]c_int{ 1, 1, 1, 1 };
+
+    var prefix_scores = mlx.mlx_array{ .ctx = null };
+    defer if (prefix_scores.ctx != null) {
+        _ = mlx.mlx_array_free(prefix_scores);
+    };
+    if (nb_prefix > 0) {
+        const fused = qsaScoreFusedEligibleFrom(q_rope, entry.qsa_pooled) and
+            qsaPooledRowContiguous(entry.qsa_pooled) and mlx.streamIsGpu(s);
+        const k32 = try self.qsaScoreOperand(entry, 1, nb_prefix, idx_hd, fused);
+        prefix_scores = try qsaScoreSheet(s, q_rope, entry.qsa_pooled, k32, fused);
+    }
+
+    const mask = try self.allocator.alloc(bool, w * kv);
+    defer self.allocator.free(mask);
+    @memset(mask, false);
+
+    const held: c_int = if (entry.aux_state.ctx != null) mlx.getShape(entry.aux_state)[1] else 0;
+    const leftover_n: c_int = offset - nb_prefix * ratio;
+
+    for (0..w) |r| {
+        const d: usize = @intCast(depth_data[r]);
+        const p_r: c_int = offset + @as(c_int, @intCast(d));
+        const kv_r: c_int = p_r + 1;
+        const nb_r: c_int = @divTrunc(kv_r, ratio);
+        const row = mask[r * kv .. (r + 1) * kv];
+        if (kv_r <= budget + ratio - 1 or nb_r <= block_topk) {
+            @memset(row[0..p], true);
+            for (0..d + 1) |j| row[p + @as(usize, @intCast(path_data[r * stride + j]))] = true;
+            continue;
+        }
+
+        const r_c: c_int = @intCast(r);
+        var row_scores = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(row_scores);
+        if (nb_r == nb_prefix) {
+            try mlx.check(mlx.mlx_slice(&row_scores, prefix_scores, &[_]c_int{ 0, r_c, 0 }, 3, &[_]c_int{ 1, r_c + 1, nb_prefix }, 3, &strides3, 3, s));
+        } else {
+            const n_extra = nb_r - nb_prefix;
+            const need = n_extra * ratio;
+            const from_k = need - leftover_n;
+            const idx_slice = path_data[r * stride .. r * stride + @as(usize, @intCast(from_k))];
+            const idx_arr = mlx.mlx_array_new_data(idx_slice.ptr, &[_]c_int{from_k}, 1, .int32);
+            defer _ = mlx.mlx_array_free(idx_arr);
+            var k_part = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(k_part);
+            try mlx.check(mlx.mlx_take_axis(&k_part, k_raw, idx_arr, 1, s));
+
+            var kb_flat = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(kb_flat);
+            if (leftover_n > 0) {
+                const ash = mlx.getShape(entry.aux_state);
+                var leftover = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(leftover);
+                try mlx.check(mlx.mlx_slice(&leftover, entry.aux_state, &[_]c_int{ 0, held - leftover_n, 0 }, 3, &[_]c_int{ ash[0], held, ash[2] }, 3, &strides3, 3, s));
+                const kparts = [_]mlx.mlx_array{ leftover, k_part };
+                const kvec = mlx.mlx_vector_array_new_data(&kparts, 2);
+                defer _ = mlx.mlx_vector_array_free(kvec);
+                try mlx.check(mlx.mlx_concatenate_axis(&kb_flat, kvec, 1, s));
+            } else {
+                try mlx.check(mlx.mlx_array_set(&kb_flat, k_part));
+            }
+            var kb4 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(kb4);
+            try mlx.check(mlx.mlx_reshape(&kb4, kb_flat, &[_]c_int{ 1, n_extra, ratio, idx_hd }, 4, s));
+            const extra_pooled = try self.qsaPooledKeys(ctx, kb4, fa.idx_k_norm, rope_dims, pos_base + nb_prefix * ratio);
+            defer _ = mlx.mlx_array_free(extra_pooled);
+            var q_r = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q_r);
+            try mlx.check(mlx.mlx_slice(&q_r, q_rope, &[_]c_int{ 0, 0, r_c, 0 }, 4, &[_]c_int{ 1, n_idx, r_c + 1, idx_hd }, 4, &strides4, 4, s));
+            const extra_k32 = try self.qsaScoreCols(extra_pooled, 1, n_extra, idx_hd);
+            defer _ = mlx.mlx_array_free(extra_k32);
+            const extra_scores = try qsaScoreSheet(s, q_r, extra_pooled, extra_k32, false);
+            defer _ = mlx.mlx_array_free(extra_scores);
+            if (nb_prefix > 0) {
+                var p_row = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(p_row);
+                try mlx.check(mlx.mlx_slice(&p_row, prefix_scores, &[_]c_int{ 0, r_c, 0 }, 3, &[_]c_int{ 1, r_c + 1, nb_prefix }, 3, &strides3, 3, s));
+                const sparts = [_]mlx.mlx_array{ p_row, extra_scores };
+                const svec = mlx.mlx_vector_array_new_data(&sparts, 2);
+                defer _ = mlx.mlx_vector_array_free(svec);
+                try mlx.check(mlx.mlx_concatenate_axis(&row_scores, svec, 2, s));
+            } else {
+                try mlx.check(mlx.mlx_array_set(&row_scores, extra_scores));
+            }
+        }
+
+        const bound_v = [_]i32{nb_r};
+        const bounds = mlx.mlx_array_new_data(&bound_v, &[_]c_int{1}, 1, .int32);
+        defer _ = mlx.mlx_array_free(bounds);
+        var picks = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(picks);
+        if (qsaSelectTopBlocks(s, row_scores, bounds, block_topk) catch null) |exact| {
+            _ = mlx.mlx_array_free(picks);
+            picks = exact;
+        } else {
+            try self.qsa_consts.ensure(s, nb_r, ratio);
+            const part = try qsaTopBlocksOps(s, row_scores, .{ .ctx = null }, self.qsa_consts.tie_bias, nb_r, block_topk);
+            defer _ = mlx.mlx_array_free(part);
+            try mlx.check(mlx.mlx_slice(&picks, part, &[_]c_int{ 0, 0, nb_r - block_topk }, 3, &[_]c_int{ 1, 1, nb_r }, 3, &strides3, 3, s));
+        }
+        try mlx.check(mlx.mlx_array_eval(picks));
+        const picks_data = mlx.mlx_array_data_int32(picks) orelse return error.SpecTreeUnsupported;
+        for (0..@as(usize, @intCast(block_topk))) |k_i| {
+            const blk_id = picks_data[k_i];
+            if (blk_id < 0 or blk_id >= nb_r) continue;
+            const b_start: usize = @as(usize, @intCast(blk_id)) * ratio_u;
+            for (b_start..b_start + ratio_u) |t_pos| {
+                if (t_pos < p) {
+                    row[t_pos] = true;
+                } else {
+                    row[p + @as(usize, @intCast(path_data[r * stride + (t_pos - p)]))] = true;
+                }
+            }
+        }
+        const tail_start: usize = @as(usize, @intCast(nb_r)) * ratio_u;
+        const end_pos: usize = @intCast(kv_r);
+        for (tail_start..end_pos) |t_pos| {
+            if (t_pos < p) {
+                row[t_pos] = true;
+            } else {
+                row[p + @as(usize, @intCast(path_data[r * stride + (t_pos - p)]))] = true;
+            }
+        }
+    }
+    return mlx.mlx_array_new_data(mask.ptr, &[_]c_int{ 1, 1, seq_len, offset + seq_len }, 4, .bool_);
 }
 
 /// Block selection -> dense `[B,1,S,kv]` QSA mask, as pure ops. `vis3` may be null-ctx

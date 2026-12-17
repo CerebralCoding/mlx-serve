@@ -12,6 +12,7 @@ const mlx_gguf = @import("../../../sdk/quant/gguf/root.zig");
 const decode_attn_quant = @import("../../../sdk/blocks/attention/decode_attn_quant.zig");
 const verify_projection = @import("../../../sdk/blocks/linear/verify_projection.zig");
 const Trunk = @import("../trunk.zig").Trunk;
+const qwen4_lora = @import("../lora.zig");
 const ForwardCtx = @import("../../../engines/mlx/forward_ctx.zig").ForwardCtx;
 const DenseMlpWeights = @import("../../../sdk/blocks/mlp/dense.zig").DenseMlpWeights;
 const MAX_BATCH_ROWS = @import("../../../engines/mlx/batched/layered.zig").MAX_BATCH_ROWS;
@@ -33,6 +34,13 @@ const fusedSwiGLU = @import("../../../sdk/blocks/mlp/fused_activations.zig").fus
 const spliceVisionRows = @import("../../../sdk/vision/splice.zig").spliceVisionRows;
 
 pub inline fn qmatmul(self: *const Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array) !mlx.mlx_array {
+    const base = try qmatmulBase(self, x, w, sc, bi);
+    if (!self.hasLora()) return base;
+    errdefer _ = mlx.mlx_array_free(base);
+    return qwen4_lora.apply(self.lora_base, self.lora_active, base, x, w, self.s);
+}
+
+inline fn qmatmulBase(self: *const Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array) !mlx.mlx_array {
     if (self.outsideLinear(w)) |ext| return ext.matmul(x, self.s);
     if (self.w8a8.active != .off) if (try self.w8a8.project(x, w, self.s)) |y| return y;
     if (fp8_rows.isRowScaledFp8(w, sc)) return fp8_rows.fp8Linear(x, w, sc, self.s);
@@ -97,8 +105,8 @@ pub fn mtpProjectionRows(self: *Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc: m
     const n: usize = @intCast(sh[0]);
     var virtual_rows: c_int = 1;
     for (sh[1 .. sh.len - 1]) |d| virtual_rows *= d;
-    // An outside plugin's weight has no affine rows for the row kernel.
-    if (virtual_rows == 1 and self.outsideLinear(if (lm_head) self.lm_head_w else w) == null) {
+    // An outside plugin's weight or active LoRA has no affine rows for the row kernel.
+    if (virtual_rows == 1 and self.outsideLinear(if (lm_head) self.lm_head_w else w) == null and !self.hasLora()) {
         const qp = self.quantParamsHinted(w, sc, lastDim(x));
         if (qp.mode == .affine) {
             if (try msvQmvRows(self.s, x, w, sc, bi, qp.bits, qp.group_size)) |y| return y;
@@ -140,7 +148,10 @@ pub fn rowGroupServes(self: *const Trunk, rows: c_int) bool {
 pub inline fn attnProj(self: *Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, decode_shape: bool, layer: u32) !mlx.mlx_array {
     if (decode_shape and sc.ctx == null and decode_attn_quant.decodeAttnQuantEnabled()) {
         if (self.attnDqFor(w, layer) catch null) |dq| {
-            return qmatmulBits(x, dq.w, dq.s, dq.b, dq.bits, dq.group_size, dq.mode, self.s);
+            const base = try qmatmulBits(x, dq.w, dq.s, dq.b, dq.bits, dq.group_size, dq.mode, self.s);
+            if (!self.hasLora()) return base;
+            errdefer _ = mlx.mlx_array_free(base);
+            return qwen4_lora.apply(self.lora_base, self.lora_active, base, x, w, self.s);
         }
     }
     return self.qmatmul(x, w, sc, bi);
@@ -325,6 +336,8 @@ test "trunk qmatmul: a ternary 2-bit pack routes through qmv2; without the flag 
     defer @import("../../../mlx/device.zig").device_gen_override = null;
     var xfm: Trunk = undefined;
     xfm.outside = null;
+    xfm.lora_base = null;
+    xfm.lora_active = null;
     xfm.w8a8 = .{};
     xfm.s = s;
     xfm.bits_cache = .{};

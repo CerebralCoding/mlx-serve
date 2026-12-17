@@ -26,6 +26,7 @@ const DtypeCastCache = @import("../../mlx/dtype.zig").DtypeCastCache;
 const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
 const Outside = @import("outside.zig").Outside;
 const outside_quant = @import("../../sdk/quant/outside.zig");
+const qwen4_lora = @import("lora.zig");
 
 pub const Trunk = struct {
     /// Borrowed: its owner (the plugin's model, or the engine's legacy shell) frees it after the trunk.
@@ -120,6 +121,9 @@ pub const Trunk = struct {
     mtp_oqe_affine_trunk: bool = false,
     /// The outside quant plugin claiming the pack: the linears and routed banks it runs (null: none claims it).
     outside: ?*Outside = null,
+    /// Borrowed launch (`--lora`) and active per-forward (`Forward.adapter_id`) LoRA adapters; owned by `plugin.Model`.
+    lora_base: ?*const qwen4_lora.Adapter = null,
+    lora_active: ?*const qwen4_lora.Adapter = null,
 
     pub var qwen4_trace: ?*mtp.Qwen4Trace = null;
     pub var qsa_engaged_logged: bool = false;
@@ -199,6 +203,7 @@ pub const Trunk = struct {
     pub const pleAdvanceSerial = @import("ple.zig").pleAdvanceSerial;
     pub const pleClaimSpecCapture = @import("ple.zig").pleClaimSpecCapture;
     pub const pleEmbedding = @import("ple.zig").pleEmbedding;
+    pub const pleEmbeddingTree = @import("ple.zig").pleEmbeddingTree;
     pub const pleEmbeddingGpu = @import("ple.zig").pleEmbeddingGpu;
     pub const pleEvalIds = @import("ple.zig").pleEvalIds;
     pub const pleFillFromIds = @import("ple.zig").pleFillFromIds;
@@ -260,6 +265,7 @@ pub const Trunk = struct {
     pub const ropeInvFreq = @import("trunk/attn.zig").ropeInvFreq;
     pub const ropeApplyCosSin = @import("trunk/attn.zig").ropeApplyCosSin;
     pub const ropeAtPositions = @import("trunk/attn.zig").ropeAtPositions;
+    pub const ropeAtTreePositions = @import("trunk/attn.zig").ropeAtTreePositions;
     pub const applyMrope = @import("trunk/attn.zig").applyMrope;
     pub const beginMropeChunk = @import("trunk/attn.zig").beginMropeChunk;
     pub const mropeCosSinAt = @import("trunk/attn.zig").mropeCosSinAt;
@@ -272,6 +278,7 @@ pub const Trunk = struct {
     pub const perSlotBatchedAttn = @import("trunk/attn.zig").perSlotBatchedAttn;
     // trunk/gdn.zig
     pub const gatedDeltaNet = @import("trunk/gdn.zig").gatedDeltaNet;
+    pub const gatedDeltaNetTree = @import("trunk/gdn.zig").gatedDeltaNetTree;
     pub const gatedDeltaNetProjected = @import("trunk/gdn.zig").gatedDeltaNetProjected;
     pub const gdnCheckFused = @import("trunk/gdn.zig").gdnCheckFused;
     pub const gdnProjGpu = @import("trunk/gdn.zig").gdnProjGpu;
@@ -365,6 +372,10 @@ pub const Trunk = struct {
     pub fn outsideLinear(self: *const Trunk, w: mlx.mlx_array) ?*const outside_quant.Weight {
         const o = self.outside orelse return null;
         return o.linearOf(w);
+    }
+
+    pub inline fn hasLora(self: *const Trunk) bool {
+        return self.lora_base != null or self.lora_active != null;
     }
 
     pub fn actDtype(self: *const Trunk) mlx.mlx_dtype {

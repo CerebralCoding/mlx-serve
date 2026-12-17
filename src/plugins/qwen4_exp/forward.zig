@@ -618,11 +618,15 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     } else {
         // Vision rows splice into the `hidden`-wide embeddings BEFORE the
         // hyper-connection tile (the reference masked_scatters, then repeats).
-        var emb = try self.embedding(token_ids);
-        {
-            errdefer _ = mlx.mlx_array_free(emb);
-            emb = try self.applyVisionEmbeddingsWith(ctx, emb, token_ids);
-        }
+        const emb = if (ctx.step_embeds) |se| blk: {
+            var copy = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&copy, se));
+            break :blk copy;
+        } else blk: {
+            const e = try self.embedding(token_ids);
+            errdefer _ = mlx.mlx_array_free(e);
+            break :blk try self.applyVisionEmbeddingsWith(ctx, e, token_ids);
+        };
         defer _ = mlx.mlx_array_free(emb);
         const reps = [_]c_int{ 1, 1, hc };
         try mlx.check(mlx.mlx_tile(&h, emb, &reps, 3, self.s));
@@ -703,7 +707,10 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         };
         try prof.lap(pre.mixed, .hc_read);
         const attn_out = switch (lw.attn) {
-            .linear => |la| if (si.gdn) try standinRef(pre.mixed) else try self.gatedDeltaNet(pre.mixed, &la, entry, layer_idx, batch, seq_len, is_prefill),
+            .linear => |la| if (si.gdn) try standinRef(pre.mixed) else if (ctx.tree) |t|
+                try self.gatedDeltaNetTree(pre.mixed, &la, entry, layer_idx, batch, seq_len, t)
+            else
+                try self.gatedDeltaNet(pre.mixed, &la, entry, layer_idx, batch, seq_len, is_prefill),
             .full => |fa| if (si.attn) try standinRef(pre.mixed) else try self.qwen4AttnWith(ctx, pre.mixed, &fa, entry, li, @intCast(offset), 0, batch, seq_len, is_prefill),
         };
         defer _ = mlx.mlx_array_free(attn_out);
@@ -795,7 +802,9 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         _ = mlx.mlx_array_set(target, sliced);
         _ = mlx.mlx_array_free(sliced);
     }
-    if (ctx.capture_hidden_all) |target_all| _ = mlx.mlx_array_set(target_all, h);
+    if (!ctx.bidirectional) {
+        if (ctx.capture_hidden_all) |target_all| _ = mlx.mlx_array_set(target_all, h);
+    }
 
     const mix = try self.hcReadPending(&h, &self.qwen4_mixer, batch, seq_len, &pending);
     // The function-scope errdefer reads `h` at unwind time, so surrender the handle where it is released.
@@ -803,6 +812,10 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     h = .{ .ctx = null };
     if (mix.inj.ctx != null) _ = mlx.mlx_array_free(mix.inj);
     const final = mix.mixed;
+    // Bidirectional draft passes (SoloSpec) expect the post-mixer [B, L, hidden] representation.
+    if (ctx.bidirectional) {
+        if (ctx.capture_hidden_all) |target_all| _ = mlx.mlx_array_set(target_all, final);
+    }
     if (self.config.dflash_bound) if (ctx.capture_layers) |cl| {
         const n_cap = layerCap(cfg.num_hidden_layers);
         for (cl.ids, cl.out) |cid, *slot| {

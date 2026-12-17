@@ -121,8 +121,8 @@ pub fn moeSharedProject(self: *Trunk, comptime proj: SharedProjKind, x: mlx.mlx_
     return switch (proj) {
         .qmatmul => try self.qmatmul(x, w, sc, bi),
         .mtp_rows => try self.mtpProjectionRows(x, w, sc, bi, false),
-        // Joined verify rows read affine rows an outside plugin's weight has not: the caller projects per row.
-        .verify_rows => if (self.outsideLinear(w) != null) null else try verifySharedProjection(self.s, x, w, sc, bi, widths),
+        // Joined verify rows read affine rows an outside plugin's weight or active LoRA has not: the caller projects per row.
+        .verify_rows => if (self.outsideLinear(w) != null or self.hasLora()) null else try verifySharedProjection(self.s, x, w, sc, bi, widths),
     };
 }
 

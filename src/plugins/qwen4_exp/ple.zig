@@ -16,6 +16,7 @@ const MAX_BATCH_ROWS = @import("../../engines/mlx/batched/layered.zig").MAX_BATC
 const L10VerifySlots = @import("../../engines/mlx/batched/row_axis_verify.zig").L10VerifySlots;
 const ProfClock = @import("../../engines/mlx/diag/profile.zig").ProfClock;
 const ForwardCtx = @import("../../engines/mlx/forward_ctx.zig").ForwardCtx;
+const SpecTree = @import("../../engines/mlx/forward_ctx.zig").SpecTree;
 const KVCache = @import("../../engines/mlx/kv/cache.zig").KVCache;
 const testing = @import("../../engines/mlx/kv/cache.zig").testing;
 const scalarOf = @import("../../engines/mlx/load/weights.zig").scalarOf;
@@ -110,6 +111,9 @@ pub fn pleEmbedding(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array, en
     const n: usize = mlx.mlx_array_size(token_ids);
     const batch: c_int = @intCast(n / @as(usize, @intCast(seq_len)));
     const shape = [_]c_int{ batch, seq_len, @intCast(emb_dim) };
+    if (ctx.tree) |t| {
+        return self.pleEmbeddingTree(ctx, token_ids, entry, seq_len, &shape, t);
+    }
     const capture = blk: {
         if (ctx.batch_slots) |slots| {
             if (!self.spec_capture_ssm) break :blk false;
@@ -507,7 +511,7 @@ pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_i
     const flat_shape = [_]c_int{ batch, seq_len, hc * hidden };
     // Prefill widths: compiled kernels norm the gated value and run the conv tail, so the gated value `gv`
     // is never stored; decode and verify keep the op chain.
-    const fused = seq_len >= PLE_TAIL_FUSED_ROWS and self.compiled_ple_gvn != null and self.compiled_ple_tail != null;
+    const fused = ctx.tree == null and seq_len >= PLE_TAIL_FUSED_ROWS and self.compiled_ple_gvn != null and self.compiled_ple_tail != null;
     var gv = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(gv);
     var gvn = mlx.mlx_array_new();
@@ -543,6 +547,21 @@ pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_i
     var cat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(cat);
     try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 1, self.s));
+    if (ctx.tree) |t| {
+        // Tree verify leaves `entry.aux_state` at `anchor_pos` and captures `cat` for tree-path commit.
+        if (entry.spec_ple_input.ctx != null) _ = mlx.mlx_array_free(entry.spec_ple_input);
+        entry.spec_ple_input = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&entry.spec_ple_input, cat));
+        const conv = try pleTreeConv(self.allocator, self.s, cat, pw.conv_w, state_len, @intCast(cfg.ple_conv_kernel), dilation, seq_len, hc * hidden, t);
+        defer _ = mlx.mlx_array_free(conv);
+        const conv_act = try self.silu(conv);
+        defer _ = mlx.mlx_array_free(conv_act);
+        var sum = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(sum);
+        try mlx.check(mlx.mlx_add(&sum, gv, conv_act, self.s));
+        if (Trunk.qwen4_trace) |tr| Qwen4Trace.set(&tr.ple_out, sum);
+        return sum;
+    }
     const out = if (fused) (try applyClosure(self.compiled_ple_tail, &.{ cat, pw.conv_w, value4, g_sig })) orelse return error.PleClosure else blk: {
         var conv = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(conv);
@@ -579,6 +598,139 @@ pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_i
 
 /// Rows from which a PLE forward takes the compiled kernels; fewer (decode, verify) keep the op chain.
 pub const PLE_TAIL_FUSED_ROWS: c_int = 17;
+
+/// Tree-mode PLE gather: hashes each tree node against its own ancestor chain and records
+/// `spec_ple_tokens = prev ++ ids` without mutating `entry.ple_prev`.
+pub fn pleEmbeddingTree(
+    self: *Trunk,
+    ctx: *ForwardCtx,
+    token_ids: mlx.mlx_array,
+    entry: *SSMCacheEntry,
+    seq_len: c_int,
+    shape: []const c_int,
+    tree: *const SpecTree,
+) !mlx.mlx_array {
+    const st = self.qwen4.?;
+    const ctx_len: usize = st.hash.ngram_size - 1;
+    const w: usize = @intCast(seq_len);
+    if (ctx_len + w > entry.spec_ple_tokens.len) return error.SpecTreeUnsupported;
+
+    const ids_c = try self.pleEvalIds(token_ids);
+    defer _ = mlx.mlx_array_free(ids_c);
+    const ids = try self.pleHostIds(ids_c);
+    defer self.allocator.free(ids);
+    if (ids.len != w) return error.SpecTreeUnsupported;
+
+    try mlx.check(mlx.mlx_array_eval(tree.parents));
+    const parents = mlx.mlx_array_data_int32(tree.parents) orelse return error.SpecTreeUnsupported;
+    const prev = plePrevOf(entry, st.hash.eos);
+    fillPleSpecTokens(entry, prev[0..ctx_len], ids);
+    entry.spec_ple_len = @intCast(ctx_len + w);
+
+    const nh = st.hash.n_heads;
+    const rows = try self.allocator.alloc(i64, w * nh);
+    defer self.allocator.free(rows);
+    for (0..w) |r| {
+        var row_prev: [8]u32 = undefined;
+        var cur: i32 = parents[r];
+        var back: usize = ctx_len;
+        var prefix_back: usize = 0;
+        while (back > 0) {
+            back -= 1;
+            if (cur >= 0) {
+                const cu: usize = @intCast(cur);
+                row_prev[back] = ids[cu];
+                cur = parents[cu];
+            } else {
+                row_prev[back] = prev[ctx_len - 1 - prefix_back];
+                prefix_back += 1;
+            }
+        }
+        st.hash.rowIds(row_prev[0..ctx_len], ids[r .. r + 1], rows[r * nh .. (r + 1) * nh]);
+    }
+    const emb_dim: usize = st.table.?.dim * nh;
+    const host = try self.allocator.alloc(f32, w * emb_dim);
+    defer self.allocator.free(host);
+    st.table.?.gather(rows, host, @intCast(ctx.moe_seq_offset.*));
+    const pk = try self.allocator.alloc(u16, w * emb_dim);
+    defer self.allocator.free(pk);
+    for (host, pk) |v, *o| o.* = qwen4_mod.bf16Rne(v);
+    return mlx.mlx_array_new_data(pk.ptr, shape.ptr, @intCast(shape.len), .bfloat16);
+}
+
+/// Tree dilated depthwise causal conv over `cat = [prev_state | gvn]` `[1, state_len + W, C]`.
+fn pleTreeConv(
+    allocator: std.mem.Allocator,
+    s: mlx.mlx_stream,
+    cat: mlx.mlx_array,
+    conv_w: mlx.mlx_array,
+    state_len: c_int,
+    k_size: c_int,
+    dilation: c_int,
+    seq_len: c_int,
+    channels: c_int,
+    tree: *const SpecTree,
+) !mlx.mlx_array {
+    try mlx.check(mlx.mlx_array_eval(tree.parents));
+    const parents = mlx.mlx_array_data_int32(tree.parents) orelse return error.SpecTreeUnsupported;
+    const w: usize = @intCast(seq_len);
+    const k_u: usize = @intCast(k_size);
+    const dil_u: usize = @intCast(dilation);
+
+    const idx = try allocator.alloc(i32, w * k_u);
+    defer allocator.free(idx);
+    for (0..w) |r| {
+        for (0..k_u) |j| {
+            const steps_back: usize = (k_u - 1 - j) * dil_u;
+            var cur: i32 = @intCast(r);
+            var rem: i32 = 0;
+            for (0..steps_back) |_| {
+                if (cur >= 0) {
+                    cur = parents[@intCast(cur)];
+                    if (cur < 0) rem = 1;
+                } else {
+                    rem += 1;
+                }
+            }
+            idx[r * k_u + j] = if (cur >= 0) state_len + cur else state_len - rem;
+        }
+    }
+    const idx_arr = mlx.mlx_array_new_data(idx.ptr, &[_]c_int{seq_len * k_size}, 1, .int32);
+    defer _ = mlx.mlx_array_free(idx_arr);
+    var gathered = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gathered);
+    try mlx.check(mlx.mlx_take_axis(&gathered, cat, idx_arr, 1, s));
+    var g4 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(g4);
+    try mlx.check(mlx.mlx_reshape(&g4, gathered, &[_]c_int{ 1, seq_len, k_size, channels }, 4, s));
+    var g4_f32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(g4_f32);
+    try mlx.check(mlx.mlx_astype(&g4_f32, g4, .float32, s));
+
+    var w2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w2);
+    try mlx.check(mlx.mlx_reshape(&w2, conv_w, &[_]c_int{ channels, k_size }, 2, s));
+    var wt = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wt);
+    try mlx.check(mlx.mlx_transpose_axes(&wt, w2, &[_]c_int{ 1, 0 }, 2, s));
+    var w4 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w4);
+    try mlx.check(mlx.mlx_reshape(&w4, wt, &[_]c_int{ 1, 1, k_size, channels }, 4, s));
+    var w4_f32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w4_f32);
+    try mlx.check(mlx.mlx_astype(&w4_f32, w4, .float32, s));
+
+    var prod = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(prod);
+    try mlx.check(mlx.mlx_multiply(&prod, g4_f32, w4_f32, s));
+    var sum_f32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sum_f32);
+    try mlx.check(mlx.mlx_sum_axis(&sum_f32, prod, 2, false, s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_astype(&out, sum_f32, mlx.mlx_array_dtype(cat), s));
+    return out;
+}
 
 fn closureStream(payload: ?*anyopaque) mlx.mlx_stream {
     return @as(*const mlx.mlx_stream, @ptrCast(@alignCast(payload.?))).*;
