@@ -42,6 +42,31 @@ pub fn allGreedy(lanes: []const kernels.SampleLane) bool {
     return true;
 }
 
+/// Tree walk from precomputed greedy token IDs `selected` `[B * w]` int32 (`accept_tree.metal`),
+/// skipping `b.head.project` and `sample_tree_mass` when `lm_head_argmax` fused projection + argmax.
+pub fn acceptTreeFromSelected(
+    g: *Graph,
+    tokens: Array,
+    parent: Array,
+    selected: Array,
+    lanes: []const kernels.SampleLane,
+    w: c_int,
+    stops: []const u32,
+) !Array {
+    const b: c_int = @intCast(lanes.len);
+    var caps: [kernels.max_slots]u32 = undefined;
+    for (lanes, 0..) |l, i| caps[i] = l.accept_cap;
+    const cap_arr = try g.fromSlice(u32, caps[0..lanes.len], &.{b});
+    var stop_buf: [16]i32 = @splat(-1);
+    const n_stops: usize = @min(stops.len, stop_buf.len);
+    for (stops[0..n_stops], stop_buf[0..n_stops]) |s_id, *dst| dst.* = @intCast(s_id);
+    const stop_arr = try g.fromSlice(i32, &stop_buf, &.{@intCast(stop_buf.len)});
+    const nstop_arr = try g.fromSlice(u32, &.{@intCast(n_stops)}, &.{1});
+    return (try kernels.launchGrid(g, &kernels.accept_tree_kernel, &.{ tokens, parent, selected, cap_arr, stop_arr, nstop_arr }, 1, .{.{ .shape = &.{ b, 2 + 2 * w }, .dtype = .int32 }}, .{ b, 1, 1 }, .{ 1, 1, 1 }, &.{
+        .{ "W", .{ .int = w } },
+    }))[0];
+}
+
 /// Fused GPU-side token selection + tree walk with optional inline softcap (`softcap > 0`).
 /// Returns `RESULT [B, 2 + 2 * w]` int32: `{ accepted, next_token, path_rows[0..w-1], emitted_tokens[0..w-1] }`.
 pub fn sampleAndAcceptTree(

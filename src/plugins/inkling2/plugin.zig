@@ -16,8 +16,10 @@ const block = @import("../../sdk/bases/block.zig");
 const run_mod = @import("../../sdk/bases/run.zig");
 const loader = @import("../llama/load.zig");
 const fused_rows = @import("../../sdk/blocks/linear/fused_rows.zig");
+const lm_head_argmax = @import("../../sdk/blocks/linear/lm_head_argmax.zig");
 const layers = @import("layers.zig");
 const kernels = @import("kernels.zig");
+const vsample = @import("vsample.zig");
 const vision = @import("vision.zig");
 const media = @import("media.zig");
 const draft = @import("draft.zig");
@@ -665,6 +667,20 @@ fn draftFinishGroup(mp: *anyopaque, slots: [*]const u32, accepted: [*]const u32,
 fn picks(g: *ops.Graph, logits: ops.Array, suppress: abi.Array) !ops.Array {
     const masked = if (suppress.ctx == null) logits else try g.where(.{ .ctx = suppress.ctx }, try g.scalar(-std.math.inf(f32), .float32), logits);
     return g.astype(try g.argmax(masked, -1, false), .int32);
+}
+
+/// Fused LM-head projection + greedy argmax directly from hidden states (`[rows]` int32); null when unsupported.
+/// Softcap `cap * tanh(x / cap)` is strictly monotonic, so argmax over raw pre-softcap logits is identical.
+fn headArgmax(g: *ops.Graph, head: *const layers.Head.Weights, hidden: ops.Array, suppress: abi.Array) !?ops.Array {
+    const lin = &head.lin;
+    if (lin.bias.ctx != null or lin.ext != null or lin.rht != null or lin.lora_count != 0 or lin.ternary) return null;
+    if (lin.s.ctx == null) {
+        return lm_head_argmax.argmaxDense(g, hidden, lin.w, head.vocab, .{ .ctx = suppress.ctx });
+    }
+    if (lin.mode == .affine) {
+        return lm_head_argmax.argmaxAffine(g, hidden, lin.w, lin.s, lin.b, lin.bits, lin.group_size, head.vocab, .{ .ctx = suppress.ctx });
+    }
+    return null;
 }
 
 /// One slot's share of an open verify (or of its plain step): the drafter proposed after the committed token `t1`.
@@ -1358,7 +1374,7 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
         if (fo.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = fo.logits.ctx });
         if (fo.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = fo.hidden.ctx });
     }
-    const raw_head = sampled and !cfg.usesRefCoda() and kernels.enabled() and mlx.streamIsGpu(m.base.s);
+    const raw_head = !cfg.usesRefCoda() and kernels.enabled() and mlx.streamIsGpu(m.base.s);
     m.split.follow(false);
     const v = run_mod.tableForward(Model, &m.base, &.{
         .mode = .batched_rows,
@@ -1382,8 +1398,14 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
 
     var paths: [max_open][]const u32 = undefined;
     if (!sampled) {
-        const flat_logits = try g.reshape(.{ .ctx = fo.logits.ctx }, &.{ @intCast(n * w_rows), -1 });
-        const picked = try picks(&g, flat_logits, fs[0].suppress_mask);
+        const picked = if (raw_head)
+            (try headArgmax(&g, &w.head, .{ .ctx = fo.hidden.ctx }, fs[0].suppress_mask)) orelse blk: {
+                const raw_l = try b.head.project(&g, &w.head.lin, .{ .ctx = fo.hidden.ctx });
+                const trimmed = try g.sliceAxis(try g.reshape(raw_l, &.{ @intCast(n * w_rows), -1 }), 1, 0, w.head.vocab);
+                break :blk try picks(&g, trimmed, fs[0].suppress_mask);
+            }
+        else
+            try picks(&g, try g.reshape(.{ .ctx = fo.logits.ctx }, &.{ @intCast(n * w_rows), -1 }), fs[0].suppress_mask);
         if (n_draft > 0) {
             try ops.evalMany(&.{ packed_b.tokens, packed_b.confidence, picked });
         } else {
@@ -1620,23 +1642,31 @@ fn stepGroup(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) !abi.V
     };
     if (!v.isOk()) return v;
 
-    const raw_logits = if (raw_head)
-        try b.head.project(&g, &w.head.lin, .{ .ctx = fo.hidden.ctx })
-    else
-        ops.Array{ .ctx = fo.logits.ctx };
-    const result = try kernels.sampleAndAcceptTreeWithSoftcap(
-        &g,
-        raw_logits,
-        w.head.vocab,
-        if (raw_head) w.head.softcap else 0.0,
-        .{ .ctx = fs[0].suppress_mask.ctx },
-        tree.tokens,
-        tree.parent,
-        sample_lanes[0..n],
-        @intCast(w_rows),
-        stops[0..n_stops],
-        .{ .tmeta = tree.tmeta, .cands = tree.cands, .next_q = tree.next_q, .draws = tree.draws, .r = tree.r, .k = tree.k },
-    );
+    const fast_result = if (raw_head and vsample.allGreedy(sample_lanes[0..n])) blk: {
+        if (try headArgmax(&g, &w.head, .{ .ctx = fo.hidden.ctx }, fs[0].suppress_mask)) |selected| {
+            break :blk try vsample.acceptTreeFromSelected(&g, tree.tokens, tree.parent, selected, sample_lanes[0..n], @intCast(w_rows), stops[0..n_stops]);
+        }
+        break :blk null;
+    } else null;
+    const result = fast_result orelse blk: {
+        const raw_logits = if (raw_head)
+            try b.head.project(&g, &w.head.lin, .{ .ctx = fo.hidden.ctx })
+        else
+            ops.Array{ .ctx = fo.logits.ctx };
+        break :blk try kernels.sampleAndAcceptTreeWithSoftcap(
+            &g,
+            raw_logits,
+            w.head.vocab,
+            if (raw_head) w.head.softcap else 0.0,
+            .{ .ctx = fs[0].suppress_mask.ctx },
+            tree.tokens,
+            tree.parent,
+            sample_lanes[0..n],
+            @intCast(w_rows),
+            stops[0..n_stops],
+            .{ .tmeta = tree.tmeta, .cands = tree.cands, .next_q = tree.next_q, .draws = tree.draws, .r = tree.r, .k = tree.k },
+        );
+    };
     // Single GPU→CPU sync per round: reads ~1.5 KB (accepted paths, next tokens, tree calibration scores).
     try ops.evalMany(&.{ result, tree.scores, tree.parent });
     const res_data = mlx.mlx_array_data_int32(result) orelse return error.Inkling2DraftRound;
