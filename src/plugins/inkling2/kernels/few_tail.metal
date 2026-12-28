@@ -3,6 +3,7 @@
 // conv state WIN [NSLOT, KT - 1, SW] f32 directly (STATE): the S rows are NSLOT slots of RPS rows, each behind ST.
 // PAR == 0: legacy 2-pass across e < D via XM.
 // PAR == 1 (NAX): slots parallelized across e < NSLOT * D with an in-register conv window (no XM unless TREE && RPS > 16).
+// SPLIT == 1: selects per-pick expert output from DN_HI when IS_HI[IDX[at]] != 0, else DN.
 const uint e = thread_position_in_grid.x;
 const uint S = RES_shape[1];
 const uint NSLOT = ST_shape[0];
@@ -18,7 +19,12 @@ if (e < nd) {
             float x = 0.0f;
             for (uint k = 0; k < KSEL; ++k) {
                 const uint at = s * KSEL + k;
-                x += float(DN[size_t(at) * D + c]) * (SCALED ? SC[IDX[at]] : 1.0f) * WTS[at];
+                const uint ex = IDX[at];
+                float dn_v = float(DN[size_t(at) * D + c]);
+                if constexpr (SPLIT) {
+                    if (IS_HI[ex] != 0) dn_v = float(DN_HI[size_t(at) * D + c]);
+                }
+                x += dn_v * (SCALED ? SC[ex] : 1.0f) * WTS[at];
             }
             const T xm = T(x);
             XM[s * D + c] = xm;
@@ -74,7 +80,12 @@ if (e < nd) {
                 float x = 0.0f;
                 for (uint k = 0; k < KSEL; ++k) {
                     const uint at = s * KSEL + k;
-                    x += float(DN[size_t(at) * D + c]) * (SCALED ? SC[IDX[at]] : 1.0f) * WTS[at];
+                    const uint ex = IDX[at];
+                    float dn_v = float(DN[size_t(at) * D + c]);
+                    if constexpr (SPLIT) {
+                        if (IS_HI[ex] != 0) dn_v = float(DN_HI[size_t(at) * D + c]);
+                    }
+                    x += dn_v * (SCALED ? SC[ex] : 1.0f) * WTS[at];
                 }
                 const float xmf = float(T(x));
                 hist[KT - 1] = xmf;
@@ -100,7 +111,12 @@ if (e < nd) {
                 float x = 0.0f;
                 for (uint k = 0; k < KSEL; ++k) {
                     const uint at = s * KSEL + k;
-                    x += float(DN[size_t(at) * D + c]) * (SCALED ? SC[IDX[at]] : 1.0f) * WTS[at];
+                    const uint ex = IDX[at];
+                    float dn_v = float(DN[size_t(at) * D + c]);
+                    if constexpr (SPLIT) {
+                        if (IS_HI[ex] != 0) dn_v = float(DN_HI[size_t(at) * D + c]);
+                    }
+                    x += dn_v * (SCALED ? SC[ex] : 1.0f) * WTS[at];
                 }
                 const T xm = T(x);
                 const float xmf = float(xm);

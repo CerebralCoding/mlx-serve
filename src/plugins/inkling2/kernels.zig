@@ -31,9 +31,9 @@ const Body = layers.Body;
 
 const CfgKey = struct {
     n_outs: u8 = 0,
-    out_ndims: [6]u8 = @splat(0),
-    out_shapes: [6][4]c_int = @splat(@splat(0)),
-    out_dtypes: [6]Dtype = @splat(.float32),
+    out_ndims: [9]u8 = @splat(0),
+    out_shapes: [9][4]c_int = @splat(@splat(0)),
+    out_dtypes: [9]Dtype = @splat(.float32),
     grid: [3]c_int = .{ 0, 0, 0 },
     tg: [3]c_int = .{ 0, 0, 0 },
     n_targs: u8 = 0,
@@ -173,7 +173,7 @@ pub var relslots_kernel: Kernel = .{ .name = "msv_inkling2_relslots", .ins = &.{
 pub var relslots_nax_kernel: Kernel = .{ .name = "msv_inkling2_relslots_nax", .ins = &.{ "q", "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "rel", "sinks", "GATE", "sizes" }, .outs = &.{ "PART", "ML" }, .source = kernelSource("plugins/inkling2/kernels/relslots_nax.metal"), .contiguous = false };
 pub var relmask_kernel: Kernel = .{ .name = "msv_inkling2_relmask", .ins = &.{ "rel", "sinks", "sizes" }, .outs = &.{"M"}, .source = kernelSource("plugins/inkling2/kernels/relmask.metal") };
 pub var sum_kernel: Kernel = .{ .name = "msv_inkling2_sum", .ins = &.{ "DN", "IDX", "INV", "SC", "WTS", "RES", "ST", "MW", "PR", "PARENT", "KP", "VP", "OP" }, .outs = &.{ "HOUT", "XM", "NST" }, .source = kernelSource("plugins/inkling2/kernels/sum.metal"), .contiguous = false };
-pub var few_tail_kernel: Kernel = .{ .name = "msv_inkling2_few_tail", .ins = &.{ "DN", "IDX", "SC", "WTS", "RES", "ST", "MW", "PR", "KP", "VP", "OP", "PARENT" }, .outs = &.{ "HOUT", "XM", "WIN" }, .source = kernelSource("plugins/inkling2/kernels/few_tail.metal"), .contiguous = false };
+pub var few_tail_kernel: Kernel = .{ .name = "msv_inkling2_few_tail", .ins = &.{ "DN", "IDX", "SC", "WTS", "RES", "ST", "MW", "PR", "KP", "VP", "OP", "PARENT", "DN_HI", "IS_HI" }, .outs = &.{ "HOUT", "XM", "WIN" }, .source = kernelSource("plugins/inkling2/kernels/few_tail.metal"), .contiguous = false };
 pub var state_kernel: Kernel = .{ .name = "msv_inkling2_state", .ins = &.{ "ST", "KP", "VP", "OP", "XM" }, .outs = &.{"NST"}, .source = kernelSource("plugins/inkling2/kernels/state.metal"), .contiguous = false };
 pub var sample_mass_kernel: Kernel = .{ .name = "msv_inkling2_sample_mass", .ins = &.{ "LOGITS", "SUPPRESS", "LPARAMS", "SC_PARAM" }, .outs = &.{ "PMASS", "PCAND_VAL", "PCAND_ID" }, .source = kernelSource("plugins/inkling2/kernels/sample_tree_mass.metal") };
 pub var sample_search_kernel: Kernel = .{ .name = "msv_inkling2_sample_search", .ins = &.{ "LOGITS", "SUPPRESS", "LPARAMS", "PMASS", "SC_PARAM", "SELECTED_FAST" }, .outs = &.{"VROW"}, .source = kernelSource("plugins/inkling2/kernels/sample_tree_search.metal") };
@@ -194,7 +194,7 @@ pub fn launch(g: *Graph, k: *Kernel, inputs: []const Array, comptime n: usize, o
 }
 
 fn buildCfgKey(comptime n: usize, outs: [n]Out, grid: [3]c_int, tg: [3]c_int, targs: TArgs) ?CfgKey {
-    if (n > 6 or targs.len > 16) return null;
+    if (n > 9 or targs.len > 16) return null;
     var key: CfgKey = .{ .n_outs = @intCast(n), .grid = grid, .tg = tg, .n_targs = @intCast(targs.len) };
     for (outs, 0..) |o, i| {
         if (o.shape.len > 4) return null;
@@ -255,7 +255,7 @@ pub fn launchGrid(g: *Graph, k: *Kernel, inputs: []const Array, comptime n: usiz
     if (kernel_host) |h| if (h.t != kernel_host_declined) {
         const hk: ?*anyopaque = if (k.host_src == h.t) k.host_built else blk: {
             var in_s: [32]sdk_host.abi.Str = undefined;
-            var out_s: [8]sdk_host.abi.Str = undefined;
+            var out_s: [9]sdk_host.abi.Str = undefined;
             if (k.ins.len > in_s.len or k.outs.len > out_s.len) break :blk null;
             for (k.ins, in_s[0..k.ins.len]) |s, *dst| dst.* = sdk_host.abi.Str.of(std.mem.span(s));
             for (k.outs, out_s[0..k.outs.len]) |s, *dst| dst.* = sdk_host.abi.Str.of(std.mem.span(s));
@@ -2566,9 +2566,45 @@ pub fn topKGroup(g: *Graph, scores: Array, bias: Array, scale: Array, k: c_int, 
 /// expert is read once for up to eight picks), then `few_tail` sums, convolves and adds, and in a verify keeps the conv
 /// window. Another bank, or more rows (their pairs sorted by expert), go through `topK` and MLX's gather, with the
 /// SwiGLU and the sum, conv and add as launches of their own.
+/// Shared `ups_grp_kernel` launch over expert-grouped tiles of width `bm` (4 or 8).
+pub fn upsGrp(g: *Graph, x: Array, w: anytype, gu_scale: Array, caps: Array, grp: [3]Array, n: c_int, inter: c_int, hidden: c_int, top_k: c_int, fmt: c_int, scaled: bool, bm: c_int) !Array {
+    const dt = ops.dtype(x);
+    const max_tiles = ops.shape(grp[0])[0];
+    const half_inter = @divExact(inter, 2);
+    const ups_sgs: c_int = if (@rem(half_inter, 4) == 0) 4 else if (@rem(half_inter, 2) == 0) 2 else 1;
+    const act = try launchGrid(g, &ups_grp_kernel, &.{ x, w.w, w.s, biasesOf(w), grp[0], grp[1], grp[2], gu_scale, caps }, 1, .{.{ .shape = &.{ n, 1, inter }, .dtype = dt }}, .{ 32 * max_tiles, half_inter, 1 }, .{ 32, ups_sgs, 1 }, &.{
+        .{ "T", .{ .dtype = dt } },                        .{ "K", .{ .int = hidden } },     .{ "I", .{ .int = inter } },
+        .{ "GS", .{ .int = @intCast(w.qp.group_size) } }, .{ "FMT", .{ .int = fmt } },       .{ "BITS", .{ .int = @intCast(w.qp.bits) } },
+        .{ "S", .{ .dtype = ops.dtype(w.s) } },           .{ "SCALED", .{ .int = @intFromBool(scaled) } }, .{ "KSEL", .{ .int = top_k } },
+        .{ "BM", .{ .int = bm } },
+    });
+    return act[0];
+}
+
+/// Shared `downs_grp_kernel` launch over expert-grouped tiles of width `bm` (4 or 8).
+pub fn downsGrp(g: *Graph, act: Array, w: anytype, grp: [3]Array, n: c_int, inter: c_int, hidden: c_int, fmt: c_int, bm: c_int) !Array {
+    const dt = ops.dtype(act);
+    const max_tiles = ops.shape(grp[0])[0];
+    const qtr_hidden = @divExact(hidden, 4);
+    const dn_sgs: c_int = if (@rem(qtr_hidden, 4) == 0) 4 else if (@rem(qtr_hidden, 2) == 0) 2 else 1;
+    const dn = try launchGrid(g, &downs_grp_kernel, &.{ act, w.w, w.s, biasesOf(w), grp[0], grp[1], grp[2] }, 1, .{.{ .shape = &.{ n, 1, hidden }, .dtype = dt }}, .{ 32 * max_tiles, qtr_hidden, 1 }, .{ 32, dn_sgs, 1 }, &.{
+        .{ "T", .{ .dtype = dt } },                        .{ "I", .{ .int = inter } },      .{ "D", .{ .int = hidden } },
+        .{ "GS", .{ .int = @intCast(w.qp.group_size) } }, .{ "FMT", .{ .int = fmt } },       .{ "BITS", .{ .int = @intCast(w.qp.bits) } },
+        .{ "S", .{ .dtype = ops.dtype(w.s) } },           .{ "BM", .{ .int = bm } },
+    });
+    return dn[0];
+}
+
+/// Optional HI-bucket expert outputs + expert-bucket mask for `few_tail.metal` (`SPLIT = 1`).
+pub const SplitDn = struct { dn_hi: Array, is_hi: Array };
+
 /// Shared `few_tail_kernel` launch (used by `expertsWithConsts` and `moe_verify_nax.forward`).
 /// On NAX (`PAR = 1`), slots run in parallel across `NSLOT * D` threads with an in-register conv window.
 pub fn fewTail(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*const layers.Consts, m: *const Middle, dn: Array, sel: Array, weights: Array, kp: Array, vp: Array, st: Array, open: ?*Open) !Tail {
+    return fewTailSplit(g, L, cfg, consts, m, dn, null, sel, weights, kp, vp, st, open);
+}
+
+pub fn fewTailSplit(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*const layers.Consts, m: *const Middle, dn: Array, split: ?SplitDn, sel: Array, weights: Array, kp: Array, vp: Array, st: Array, open: ?*Open) !Tail {
     const dt = ops.dtype(m.x);
     const s = ops.shape(m.x)[1];
     const top_k: c_int = @intCast(cfg.top_k);
@@ -2587,7 +2623,9 @@ pub fn fewTail(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*const l
     const total_threads = (if (par_tail) nslot else 1) * hidden + if (is_open) nslot * (kt - 1) * sw + s * off else nslot * (kt - 1) * off;
     const need_xm = !par_tail or (tree_parent != null and rps > 16);
     const row_out: Out = .{ .shape = &.{ 1, s, hidden }, .dtype = dt };
-    const ft = try launch(g, &few_tail_kernel, &.{ dn, sel, dn_scale, weights, m.residual, st, L.mlp_conv, conv_scale, kp, vp, m.op, par }, 3, .{
+    const dn_hi = if (split) |sp| sp.dn_hi else dn;
+    const is_hi = if (split) |sp| sp.is_hi else sel;
+    const ft = try launch(g, &few_tail_kernel, &.{ dn, sel, dn_scale, weights, m.residual, st, L.mlp_conv, conv_scale, kp, vp, m.op, par, dn_hi, is_hi }, 3, .{
         row_out,
         if (need_xm) row_out else unused,
         if (is_open) .{ .shape = &.{ nslot, kt - 1 + rps, sw }, .dtype = .float32 } else .{ .shape = &.{ nslot, kt - 1, sw }, .dtype = .float32 },
@@ -2601,6 +2639,7 @@ pub fn fewTail(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*const l
         .{ "STATE", .{ .int = @intFromBool(!is_open) } },
         .{ "TREE", .{ .int = @intFromBool(tree_parent != null) } },
         .{ "PAR", .{ .int = @intFromBool(par_tail) } },
+        .{ "SPLIT", .{ .int = @intFromBool(split != null) } },
     });
     if (open) |v| {
         v.window = try v.g.keep(ft[2]);
@@ -2643,26 +2682,10 @@ fn expertsWithConsts(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*c
         const sel = try g.reshape(picks[0], &.{n});
         const bm = groupTileWidth(n);
         const grp: [3]Array = if (tkg) |tk| .{ tk[2], tk[3], tk[4] } else try groupPicks(g, sel, cfg.num_experts);
-        const max_tiles = ops.shape(grp[0])[0];
         const gu_scale = if (L.gate_up_scale.ctx != null) L.gate_up_scale else caps;
-        const gu_scaled: TArg = .{ .int = @intFromBool(L.gate_up_scale.ctx != null) };
-        const act_out: [1]Out = .{.{ .shape = &.{ n, 1, inter }, .dtype = dt }};
-        const half_inter = @divExact(inter, 2);
-        const ups_sgs: c_int = if (@rem(half_inter, 4) == 0) 4 else if (@rem(half_inter, 2) == 0) 2 else 1;
-        const act = try launchGrid(g, &ups_grp_kernel, &.{ m.x, L.gate_up.w, L.gate_up.s, biasesOf(&L.gate_up), grp[0], grp[1], grp[2], gu_scale, caps }, 1, act_out, .{ 32 * max_tiles, half_inter, 1 }, .{ 32, ups_sgs, 1 }, &.{
-            .{ "T", .{ .dtype = dt } },                               .{ "K", .{ .int = hidden } },     .{ "I", .{ .int = inter } },
-            .{ "GS", .{ .int = @intCast(L.gate_up.qp.group_size) } }, .{ "FMT", .{ .int = gu_fmt.? } }, .{ "BITS", .{ .int = @intCast(L.gate_up.qp.bits) } },
-            .{ "S", .{ .dtype = ops.dtype(L.gate_up.s) } },           .{ "SCALED", gu_scaled },         .{ "KSEL", .{ .int = top_k } },
-            .{ "BM", .{ .int = bm } },
-        });
-        const qtr_hidden = @divExact(hidden, 4);
-        const dn_sgs: c_int = if (@rem(qtr_hidden, 4) == 0) 4 else if (@rem(qtr_hidden, 2) == 0) 2 else 1;
-        const dn = try launchGrid(g, &downs_grp_kernel, &.{ act[0], L.down.w, L.down.s, biasesOf(&L.down), grp[0], grp[1], grp[2] }, 1, .{.{ .shape = &.{ n, 1, hidden }, .dtype = dt }}, .{ 32 * max_tiles, qtr_hidden, 1 }, .{ 32, dn_sgs, 1 }, &.{
-            .{ "T", .{ .dtype = dt } },                            .{ "I", .{ .int = inter } },      .{ "D", .{ .int = hidden } },
-            .{ "GS", .{ .int = @intCast(L.down.qp.group_size) } }, .{ "FMT", .{ .int = dn_fmt.? } }, .{ "BITS", .{ .int = @intCast(L.down.qp.bits) } },
-            .{ "S", .{ .dtype = ops.dtype(L.down.s) } },           .{ "BM", .{ .int = bm } },
-        });
-        return fewTail(g, L, cfg, consts, m, dn[0], sel, weights, kp, vp, st, open);
+        const act = try upsGrp(g, m.x, &L.gate_up, gu_scale, caps, grp, n, inter, hidden, top_k, gu_fmt.?, L.gate_up_scale.ctx != null, bm);
+        const dn = try downsGrp(g, act, &L.down, grp, n, inter, hidden, dn_fmt.?, bm);
+        return fewTail(g, L, cfg, consts, m, dn, sel, weights, kp, vp, st, open);
     }
 
     if (s > packed_rows and open == null) if (try moeNaxPrefill(g, L, cfg, m.x, picks[0], caps)) |nax| {
