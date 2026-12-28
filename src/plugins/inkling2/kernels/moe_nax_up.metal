@@ -1,5 +1,8 @@
 // Inkling 2 NAX prefill gate_up: reads expert inputs directly via rmap and fuses interleaved soft-capped SwiGLU.
-using Q = metal::conditional_t<MX == 1, omlx_gqmm::Fp4Q<T, GS>, omlx_gqmm::AffineQ<T, GS, BITS>>;
+using Q = metal::conditional_t<
+    MX == 1,
+    metal::conditional_t<BITS == 8, omlx_gqmm::Mxfp8Q<T, GS>, omlx_gqmm::Fp4Q<T, GS>>,
+    omlx_gqmm::AffineQ<T, GS, BITS>>;
 using G = omlx_gqmm::Geo<BM, BK>;
 using WT = typename Q::WT;
 constexpr int BKP = BK + 16 / sizeof(WT);

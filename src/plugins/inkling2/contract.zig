@@ -4647,7 +4647,7 @@ const SortInv = struct {
     }
 };
 
-const MoeFmt = enum { affine, nvfp4, mxfp4 };
+const MoeFmt = enum { affine, nvfp4, mxfp4, mxfp8 };
 const MOE_NAX_E: usize = 16;
 const moe_nax_up_launch = metal.Launch{
     .name = "msv_inkling2_moe_nax_up",
@@ -4762,6 +4762,11 @@ const MoeNaxUp = struct {
             return @as(f64, @floatFromInt(self.aff.codes[at])) * self.aff.scales[g] + self.aff.biases[g];
         }
         const s = self.fp4_sc[at / self.gs];
+        if (self.fmt == .mxfp8) {
+            const c = self.fp4_codes[at];
+            if (s == 0xff or (c & 0x7f) == 0x7f) return std.math.nan(f64);
+            return host.e4m3(c) * host.e8m0(s);
+        }
         if (self.fmt == .mxfp4) return host.e2m1(self.fp4_codes[at]) * host.e8m0(s);
         if (s & 0x7f == 0x7f) return std.math.nan(f64);
         return host.e2m1(self.fp4_codes[at]) * host.e4m3(s);
@@ -4854,6 +4859,26 @@ const MoeNaxUp = struct {
             w_arr = try self.rig.input(.uint32, &.{ MOE_NAX_E, ci(n_full), ci(k * self.bits / 32) }, self.aff.words);
             s_arr = try self.rig.input(.bfloat16, &.{ MOE_NAX_E, ci(n_full), ci(k / self.gs) }, self.aff.scales);
             b_arr = try self.rig.input(.bfloat16, &.{ MOE_NAX_E, ci(n_full), ci(k / self.gs) }, self.aff.biases);
+        } else if (self.fmt == .mxfp8) {
+            self.fp4_codes = try a.alloc(u8, total_w_rows * k);
+            self.fp4_sc = try a.alloc(u8, total_w_rows * (k / self.gs));
+            if (stress) {
+                for (self.fp4_codes, 0..) |*c, i| c.* = if ((i % 3) == 0) 0x00 else 0x38;
+                for (0..total_w_rows) |r| {
+                    const row = self.fp4_codes[r * k ..][0..k];
+                    for (0..k / 2) |j| row[k - 1 - j] = row[j];
+                }
+                @memset(self.fp4_sc, 127);
+            } else {
+                for (self.fp4_codes) |*c| c.* = host.e4m3Code(rng, -3, 2, true);
+                for (self.fp4_sc) |*s| s.* = 121 + rng.uintLessThan(u8, 7);
+            }
+            const words = try host.packAffine(a, self.fp4_codes, total_w_rows, k, 8);
+            const scf = try a.alloc(f64, self.fp4_sc.len);
+            for (scf, self.fp4_sc) |*o, s| o.* = @floatFromInt(s);
+            w_arr = try self.rig.input(.uint32, &.{ MOE_NAX_E, ci(n_full), ci(k / 4) }, words);
+            s_arr = try self.rig.input(.uint8, &.{ MOE_NAX_E, ci(n_full), ci(k / self.gs) }, scf);
+            b_arr = try self.rig.input(.bfloat16, &.{16}, &zeros16);
         } else {
             self.fp4_codes = try a.alloc(u8, total_w_rows * k);
             self.fp4_sc = try a.alloc(u8, total_w_rows * (k / self.gs));
@@ -5015,6 +5040,7 @@ const MoeNaxUp = struct {
             .affine => .affine,
             .nvfp4 => .nvfp4,
             .mxfp4 => .mxfp4,
+            .mxfp8 => .mxfp8,
         };
         const bank = struct {
             w: mlx.mlx_array,
@@ -5519,6 +5545,8 @@ pub fn register(set: *kc.Set) !void {
         .{ MoeFmt.nvfp4, 4, 16, false, "NVFP4", moe_nax_seg },
         .{ MoeFmt.nvfp4, 4, 16, true, "NVFP4, scaled", moe_nax_served },
         .{ MoeFmt.mxfp4, 4, 32, false, "MXFP4", moe_nax_seg },
+        .{ MoeFmt.mxfp8, 8, 32, false, "MXFP8", moe_nax_seg },
+        .{ MoeFmt.mxfp8, 8, 32, true, "MXFP8, scaled", moe_nax_served },
         .{ MoeFmt.affine, 2, 64, false, "2-bit g64", moe_nax_served },
         .{ MoeFmt.affine, 3, 64, false, "3-bit g64", moe_nax_served },
         .{ MoeFmt.affine, 4, 32, false, "4-bit g32", moe_nax_seg },

@@ -325,6 +325,7 @@ pub fn mtpLookupIndex(self: *Generator, allocator: std.mem.Allocator) !*mtp_look
             if (plugin_driver.adoptFor(self.xfm, self.prompt_ids_owned)) |a| if (a.len >= self.prompt_ids_owned.len)
                 try idx.extend(a.tail[0..@min(a.tail.len, MAX_EARLIER_ANSWER)]);
         try idx.extend(self.prompt_ids_owned);
+        idx.indexPromptShadows(self.tok, self.prompt_ids_owned) catch {};
         self.mtp_lookup_idx = idx;
         self.mtp_lookup_gen = 0;
     }

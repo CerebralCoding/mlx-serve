@@ -28,9 +28,9 @@ fn inputFromArray(rig: *metal.Rig, arr: mlx.mlx_array) !mlx.mlx_array {
 const vmoe_group_launch = metal.Launch{
     .name = "msv_inkling2_vmoe_group",
     .inputs = &.{ "SC", "RB", "PR" },
-    .outputs = &.{ "IDX", "WTS", "TEXP", "TCNT", "TPICK" },
+    .outputs = &.{ "IDX", "WTS", "TEXP", "TCNT", "TPICK", "LO_EXP", "LO_CNT", "LO_PICK", "IS_HI" },
     .source = source("plugins/inkling2/kernels/vmoe_group.metal"),
-    .tg_bytes = 8256,
+    .tg_bytes = 8320,
     .m1 = 1024,
     .m2 = 1024,
 };
@@ -41,7 +41,7 @@ const vmoe_up_nax_launch = metal.Launch{
     .outputs = &.{"ACT"},
     .source = source("plugins/inkling2/kernels/vmoe_up_nax.metal"),
     .header = moe_nax.vmoe_header,
-    .tg_bytes = 11648,
+    .tg_bytes = 6272,
     .m1 = 1024,
     .m2 = 1024,
     .offline = false,
@@ -54,7 +54,7 @@ const vmoe_down_nax_launch = metal.Launch{
     .outputs = &.{"DN"},
     .source = source("plugins/inkling2/kernels/vmoe_down_nax.metal"),
     .header = moe_nax.vmoe_header,
-    .tg_bytes = 11648,
+    .tg_bytes = 6208,
     .m1 = 1024,
     .m2 = 1024,
     .offline = false,
@@ -66,6 +66,7 @@ const VmoeGroup = struct {
     rig: metal.Rig,
     launch: *const metal.Launch = &vmoe_group_launch,
     arena: std.heap.ArenaAllocator,
+    split: bool = false,
     shape: Shape = undefined,
     sc: []f64 = &.{},
     rb: []f64 = &.{},
@@ -75,8 +76,8 @@ const VmoeGroup = struct {
 
     const Self = @This();
 
-    fn init(a: std.mem.Allocator) Self {
-        return .{ .rig = metal.Rig.init(a), .arena = .init(a) };
+    fn init(a: std.mem.Allocator, split: bool) Self {
+        return .{ .rig = metal.Rig.init(a), .arena = .init(a), .split = split };
     }
 
     pub fn deinit(self: *Self) void {
@@ -84,28 +85,42 @@ const VmoeGroup = struct {
         self.arena.deinit();
     }
 
-    pub fn geometry(_: *const Self, shape: Shape) ?metal.Geometry {
+    pub fn geometry(self: *const Self, shape: Shape) ?metal.Geometry {
         const s: c_int = @intCast(shape.rows);
         const e: c_int = @intCast(shape.n);
         const k: c_int = @intCast(shape.k);
         if (s < 2 or s > moe_nax.max_verify_rows or e == 0 or e > 128 or @rem(e, 32) != 0 or k == 0 or k > 16) return null;
         const n = s * k;
         if (n > moe_nax.max_picks) return null;
-        const max_tiles = moe_nax.maxTilesFor(n, @intCast(e));
+        const max_hi = if (self.split) moe_nax.maxHiTilesFor(n) else moe_nax.maxTilesFor(n, @intCast(e));
+        const max_lo = moe_nax.maxLoTilesFor(n, @intCast(e));
         const rpar: c_int = @min(s, @divTrunc(512, e));
         const tg: c_int = rpar * e;
         const maxn: c_int = if (n <= 64) 64 else if (n <= 256) 256 else if (n <= 512) 512 else moe_nax.max_picks;
         var g = metal.Geometry{ .grid = .{ tg, 1, 1 }, .tg = .{ tg, 1, 1 } };
         g.out(&.{ 1, s, k }, .uint32);
         g.out(&.{ 1, s, k }, .float32);
-        g.out(&.{max_tiles}, .uint32);
-        g.out(&.{max_tiles}, .uint32);
-        g.out(&.{max_tiles * moe_nax.tile_bm}, .uint32);
-        g.unread = 1 << 4; // trailing unused pick slots beyond TCNT[tile] are unread by design
+        g.out(&.{max_hi}, .uint32);
+        g.out(&.{max_hi}, .uint32);
+        g.out(&.{max_hi * moe_nax.tile_bm}, .uint32);
+        if (self.split) {
+            g.out(&.{max_lo}, .uint32);
+            g.out(&.{max_lo}, .uint32);
+            g.out(&.{max_lo * moe_nax.lo_tile_bm}, .uint32);
+            g.out(&.{e}, .uint8);
+            g.unread = (1 << 4) | (1 << 7); // unused trailing pick slots in TPICK / LO_PICK
+        } else {
+            g.out(&.{1}, .float32);
+            g.out(&.{1}, .float32);
+            g.out(&.{1}, .float32);
+            g.out(&.{1}, .float32);
+            g.unread = (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8);
+        }
         g.int("E", e);
         g.int("KSEL", k);
         g.int("MAXN", maxn);
         g.int("TG", tg);
+        g.int("SPLIT", @intFromBool(self.split));
         return g;
     }
 
@@ -192,6 +207,10 @@ const VmoeGroup = struct {
     fn wrapper(self: *Self) ![]const u8 {
         var g = ops.Graph.init(self.rig.a, self.rig.stream());
         defer g.deinit();
+        if (self.split) {
+            const out = try moe_nax.topKGroupSplit(&g, self.args[0], self.args[1], self.args[2], @intCast(self.shape.k), @intCast(self.shape.n));
+            return self.rig.bytesOf(&.{ out[0], out[1], out[2], out[3], out[5], out[6], out[8] });
+        }
         const out = try moe_nax.topKGroup16(&g, self.args[0], self.args[1], self.args[2], @intCast(self.shape.k), @intCast(self.shape.n));
         return self.rig.bytesOf(&.{ out[0], out[1], out[2], out[3] });
     }
@@ -257,7 +276,7 @@ const VmoeNax = struct {
         const mt = moe_nax.maxTilesFor(picks, self.num_experts);
         const bits_arg: c_int = if (self.fmt == 3) @intCast(self.bits) else 4;
         if (self.is_up) {
-            var g = metal.Geometry{ .grid = .{ 128 * @divExact(n_out, 32), mt, 1 }, .tg = .{ 128, 1, 1 } };
+            var g = metal.Geometry{ .grid = .{ 128 * @divExact(n_out, 16), mt, 1 }, .tg = .{ 128, 1, 1 } };
             g.out(&.{ picks, 1, n_out }, .bfloat16);
             g.dtype("T", .bfloat16);
             g.dtype("S", .bfloat16);
@@ -270,7 +289,7 @@ const VmoeNax = struct {
             g.int("KSEL", self.top_k);
             return g;
         }
-        var g = metal.Geometry{ .grid = .{ 128 * @divExact(n_out, 64), mt, 1 }, .tg = .{ 128, 1, 1 } };
+        var g = metal.Geometry{ .grid = .{ 128 * @divExact(n_out, 32), mt, 1 }, .tg = .{ 128, 1, 1 } };
         g.out(&.{ picks, 1, n_out }, .bfloat16);
         g.dtype("T", .bfloat16);
         g.dtype("S", .bfloat16);
@@ -447,8 +466,17 @@ const VmoeNax = struct {
 };
 
 pub fn register(set: *kc.Set) !void {
-    try set.add(VmoeGroup, .init(set.a), .{
+    try set.add(VmoeGroup, .init(set.a, false), .{
         .name = "inkling2 vmoe_group (BM=16 routing + tile pack)",
+        .accum = .none,
+        .depth = host.depthOne,
+        .out = .f32,
+        .nan = .{ .stated = "NaN router score is excluded from top-k selection; remaining weights stay finite" },
+        .tiles = .{ .{}, .{}, .{} },
+        .served = &.{ .{ .rows = 8, .n = 32, .k = 8 }, .{ .rows = 48, .n = 128, .k = 8 }, .{ .rows = 96, .n = 128, .k = 8 } },
+    }, null);
+    try set.add(VmoeGroup, .init(set.a, true), .{
+        .name = "inkling2 vmoe_group (SPLIT=1 Lo/Hi routing + tile pack)",
         .accum = .none,
         .depth = host.depthOne,
         .out = .f32,
@@ -507,7 +535,10 @@ test "kernel contract inkling2 moe_verify_nax: each declared launch matches its 
             const shape = k.spec.served[0];
             try std.testing.expect(try p.prepare(shape, .random, 11));
             try p.run();
-            const ours = try a.dupe(u8, try p.rig.bytesOf(&.{ p.rig.output(0), p.rig.output(1), p.rig.output(2), p.rig.output(3) }));
+            const ours = try a.dupe(u8, if (p.split)
+                try p.rig.bytesOf(&.{ p.rig.output(0), p.rig.output(1), p.rig.output(2), p.rig.output(3), p.rig.output(5), p.rig.output(6), p.rig.output(8) })
+            else
+                try p.rig.bytesOf(&.{ p.rig.output(0), p.rig.output(1), p.rig.output(2), p.rig.output(3) }));
             defer a.free(ours);
             try std.testing.expectEqualSlices(u8, try p.wrapper(), ours);
         } else {

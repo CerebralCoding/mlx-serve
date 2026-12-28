@@ -51,7 +51,9 @@ pub fn plan(rows: c_int, experts: c_int, k: c_int, n: c_int, paired: bool) Plan 
 fn supported(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, bits: u32, group: u32, mx: bool, row_map: ?mlx.mlx_array, prompt: bool) bool {
     if (x.ctx == null or w.ctx == null or sc.ctx == null or idx.ctx == null) return false;
     if (mx) {
-        if (bits != 4 or (group != 32 and group != 16) or bi.ctx != null or mlx.mlx_array_dtype(sc) != .uint8) return false;
+        const ok_fp4 = bits == 4 and (group == 32 or group == 16);
+        const ok_fp8 = bits == 8 and group == 32;
+        if ((!ok_fp4 and !ok_fp8) or bi.ctx != null or mlx.mlx_array_dtype(sc) != .uint8) return false;
     } else {
         if (bi.ctx == null) return false;
         if (bits != 2 and bits != 3 and bits != 4 and bits != 8) return false;
@@ -320,7 +322,7 @@ fn canary(key: CanaryKey, s: mlx.mlx_stream) !bool {
     try mlx.check(mlx.mlx_random_normal(&wf, &w_shape, 3, .bfloat16, 0, 0.05, random_key, s));
     var q = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(q);
-    try mlx.check(mlx.mlx_quantize(&q, wf, mlx.mlx_optional_int.some(@intCast(key.group)), mlx.mlx_optional_int.some(@intCast(key.bits)), modeName(key.mx, key.group), .{}, s));
+    try mlx.check(mlx.mlx_quantize(&q, wf, mlx.mlx_optional_int.some(@intCast(key.group)), mlx.mlx_optional_int.some(@intCast(key.bits)), modeName(key.mx, key.bits, key.group), .{}, s));
     const w = try outputAt(q, 0);
     defer _ = mlx.mlx_array_free(w);
     const sc = try outputAt(q, 1);
@@ -355,7 +357,7 @@ fn canary(key: CanaryKey, s: mlx.mlx_stream) !bool {
 fn stockGather(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, ids: mlx.mlx_array, bits: u32, group: u32, mx: bool, s: mlx.mlx_stream) !mlx.mlx_array {
     var ref = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(ref);
-    try mlx.check(mlx.mlx_gather_qmm(&ref, x, w, sc, bi, .{}, ids, true, mlx.mlx_optional_int.some(@intCast(group)), mlx.mlx_optional_int.some(@intCast(bits)), modeName(mx, group), .{ .ctx = null }, true, s));
+    try mlx.check(mlx.mlx_gather_qmm(&ref, x, w, sc, bi, .{}, ids, true, mlx.mlx_optional_int.some(@intCast(group)), mlx.mlx_optional_int.some(@intCast(bits)), modeName(mx, bits, group), .{ .ctx = null }, true, s));
     return ref;
 }
 
@@ -363,7 +365,7 @@ fn stockGather(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.ml
 fn floatReferenceClose(got: mlx.mlx_array, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, ids: mlx.mlx_array, bits: u32, group: u32, mx: bool, s: mlx.mlx_stream) !bool {
     var wd = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(wd);
-    try mlx.check(mlx.mlx_dequantize(&wd, w, sc, bi, mlx.mlx_optional_int.some(@intCast(group)), mlx.mlx_optional_int.some(@intCast(bits)), modeName(mx, group), .{}, .{ .value = .float32, .has_value = true }, s));
+    try mlx.check(mlx.mlx_dequantize(&wd, w, sc, bi, mlx.mlx_optional_int.some(@intCast(group)), mlx.mlx_optional_int.some(@intCast(bits)), modeName(mx, bits, group), .{}, .{ .value = .float32, .has_value = true }, s));
     var gathered = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(gathered);
     try mlx.check(mlx.mlx_take_axis(&gathered, wd, ids, 0, s));
@@ -407,9 +409,9 @@ fn withinPeak(got: mlx.mlx_array, ref: mlx.mlx_array, s: mlx.mlx_stream) !bool {
     return std.math.isFinite(err) and err <= scale / 64;
 }
 
-/// An FP4 bank is MXFP4 at group 32 (e8m0 scales) or NVFP4 at group 16 (e4m3 scales).
-fn modeName(mx: bool, group: u32) [*:0]const u8 {
-    return if (!mx) "affine" else if (group == 16) "nvfp4" else "mxfp4";
+/// A microscaling FP bank is MXFP8 (8-bit g32), NVFP4 (4-bit g16), or MXFP4 (4-bit g32).
+fn modeName(mx: bool, bits: u32, group: u32) [*:0]const u8 {
+    return if (!mx) "affine" else if (bits == 8) "mxfp8" else if (group == 16) "nvfp4" else "mxfp4";
 }
 
 fn armed(key: CanaryKey, s: mlx.mlx_stream) bool {
@@ -459,7 +461,7 @@ fn sortedGatherAt(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx
     const out = try launchWithTiles(x, w, sc, bi, idx, use_tiles, bits, group, mx, p, s);
     if (!engaged_logged) {
         engaged_logged = true;
-        log.info("[gather-nax] engaged: {s} bm={d} bk={d} M={d} E={d} N={d} K={d} {s}\n", .{ @tagName(p.sched), p.bm, p.bk, xs[0], ws[0], ws[1], xs[2], modeName(mx, group) });
+        log.info("[gather-nax] engaged: {s} bm={d} bk={d} M={d} E={d} N={d} K={d} {s}\n", .{ @tagName(p.sched), p.bm, p.bk, xs[0], ws[0], ws[1], xs[2], modeName(mx, bits, group) });
     }
     return out;
 }
@@ -520,7 +522,7 @@ fn canaryMapped(key: CanaryKey, paired: bool, weighted: bool, s: mlx.mlx_stream)
     defer _ = mlx.mlx_vector_array_free(q);
     const group = mlx.mlx_optional_int.some(@intCast(key.group));
     const bits = mlx.mlx_optional_int.some(@intCast(key.bits));
-    try mlx.check(mlx.mlx_quantize(&q, wf, group, bits, modeName(key.mx, key.group), .{}, s));
+    try mlx.check(mlx.mlx_quantize(&q, wf, group, bits, modeName(key.mx, key.bits, key.group), .{}, s));
     const w = try outputAt(q, 0);
     defer _ = mlx.mlx_array_free(w);
     const sc = try outputAt(q, 1);
@@ -546,7 +548,7 @@ fn canaryMapped(key: CanaryKey, paired: bool, weighted: bool, s: mlx.mlx_stream)
     try mlx.check(mlx.mlx_multiply(&uf, wf, two_bf16, s));
     var uq = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(uq);
-    try mlx.check(mlx.mlx_quantize(&uq, uf, group, bits, modeName(key.mx, key.group), .{}, s));
+    try mlx.check(mlx.mlx_quantize(&uq, uf, group, bits, modeName(key.mx, key.bits, key.group), .{}, s));
     const uw = try outputAt(uq, 0);
     defer _ = mlx.mlx_array_free(uw);
     const us = try outputAt(uq, 1);
@@ -625,7 +627,7 @@ fn sortedGatherMappedAt(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_arr
     const out = try launchMappedWithTiles(x, row_map, w, sc, bi, idx, null, use_tiles, bits, group, mx, key.plan, s);
     if (!mapped_engaged_logged) {
         mapped_engaged_logged = true;
-        log.info("[gather-nax] row map engaged: M={d} E={d} N={d} K={d} {s}\n", .{ mlx.getShape(idx)[0], mlx.getShape(w)[0], mlx.getShape(w)[1], mlx.getShape(x)[2], modeName(mx, group) });
+        log.info("[gather-nax] row map engaged: M={d} E={d} N={d} K={d} {s}\n", .{ mlx.getShape(idx)[0], mlx.getShape(w)[0], mlx.getShape(w)[1], mlx.getShape(x)[2], modeName(mx, bits, group) });
     }
     return out;
 }
@@ -678,7 +680,7 @@ fn sortedGateUpAll(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, s
     if (scales.bits() != 0) {
         if (!scaled_engaged_logged) {
             scaled_engaged_logged = true;
-            log.info("[gather-nax] paired SwiGLU engaged with per-expert scales (gate={} up={} limit={d}): M={d} E={d} N={d} K={d} {s}\n", .{ scales.gate != null, scales.up != null, limit, mlx.getShape(idx)[0], mlx.getShape(w)[0], mlx.getShape(w)[1], mlx.getShape(x)[2], modeName(mx, group) });
+            log.info("[gather-nax] paired SwiGLU engaged with per-expert scales (gate={} up={} limit={d}): M={d} E={d} N={d} K={d} {s}\n", .{ scales.gate != null, scales.up != null, limit, mlx.getShape(idx)[0], mlx.getShape(w)[0], mlx.getShape(w)[1], mlx.getShape(x)[2], modeName(mx, bits, group) });
         }
     } else if (!paired_engaged_logged) {
         paired_engaged_logged = true;
@@ -929,7 +931,7 @@ fn randomBank(experts: c_int, n: c_int, k: c_int, bits: u32, group: u32, mx: boo
     try mlx.check(mlx.mlx_random_normal(&wf, &[_]c_int{ experts, n, k }, 3, .bfloat16, 0, 0.05, key, s));
     var q = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(q);
-    try mlx.check(mlx.mlx_quantize(&q, wf, mlx.mlx_optional_int.some(@intCast(group)), mlx.mlx_optional_int.some(@intCast(bits)), modeName(mx, group), .{}, s));
+    try mlx.check(mlx.mlx_quantize(&q, wf, mlx.mlx_optional_int.some(@intCast(group)), mlx.mlx_optional_int.some(@intCast(bits)), modeName(mx, bits, group), .{}, s));
     const w = try outputAt(q, 0);
     errdefer _ = mlx.mlx_array_free(w);
     const sc = try outputAt(q, 1);
@@ -1049,8 +1051,8 @@ test "segmented NAX sorted gather row map and paired SwiGLU match composed proje
         defer _ = mlx.mlx_vector_array_free(up_q);
         const group = mlx.mlx_optional_int.some(@intCast(case.group));
         const bits = mlx.mlx_optional_int.some(@intCast(case.bits));
-        try mlx.check(mlx.mlx_quantize(&gate_q, gate_f, group, bits, modeName(case.mx, case.group), .{}, s));
-        try mlx.check(mlx.mlx_quantize(&up_q, up_f, group, bits, modeName(case.mx, case.group), .{}, s));
+        try mlx.check(mlx.mlx_quantize(&gate_q, gate_f, group, bits, modeName(case.mx, case.bits, case.group), .{}, s));
+        try mlx.check(mlx.mlx_quantize(&up_q, up_f, group, bits, modeName(case.mx, case.bits, case.group), .{}, s));
         const gw = try outputAt(gate_q, 0);
         defer _ = mlx.mlx_array_free(gw);
         const gs = try outputAt(gate_q, 1);
@@ -1808,4 +1810,12 @@ test "sortedGateUpPromptWithTiles and sortedGatherPromptWithTiles match separate
     defer _ = mlx.mlx_array_free(got_down);
     try expectBitEqual(got_down, ref_down, s);
     try std.testing.expectEqual(before_down, mm_configs.builds);
+}
+
+test "segmented NAX sorted gather supports MXFP8 g32 bit-identically to MLX" {
+    try requireNax();
+    errdefer dropOwnLatch();
+    const s = mlx.gpuStream();
+    try testCase(1024, 32, 128, 256, 8, 32, true, s);
+    try testCase(1024, 32, 96, 160, 8, 32, true, s);
 }

@@ -1750,7 +1750,9 @@ test "parseTokenizerContent packs strings into string_slab and frees the JSON DO
     defer tok.deinit();
 
     const slab = tok.string_slab orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(usize, "a".len + "b".len + "ab".len + "a".len + "b".len + "<|end|>".len), slab.len);
+    try testing.expectEqual(@as(usize, "a".len + "b".len + "ab".len + "<|end|>".len), slab.len);
+    try testing.expect(tok.id_merges != null);
+    try testing.expectEqual(@as(usize, 1), tok.mergeCount());
 
     const ids = try tok.encode(a, "ab<|end|>");
     defer a.free(ids);

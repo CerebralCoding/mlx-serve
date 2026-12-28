@@ -1225,7 +1225,7 @@ const Fp128 = [64]u8;
 /// reload at a reused address) re-runs the digest.
 fn fingerprint(tok: *const Tokenizer) Fp128 {
     var h = std.hash.Wyhash.init(0xfeedca7);
-    const counts = [_]usize{ tok.vocab.count(), tok.id_to_token.count(), tok.merge_ranks.count(), tok.special_tokens.count() };
+    const counts = [_]usize{ tok.vocab.count(), tok.id_to_token.count(), tok.mergeCount(), tok.special_tokens.count() };
     h.update(std.mem.sliceAsBytes(&counts));
     h.update(std.mem.asBytes(&tok.digit_group));
     h.update(std.mem.asBytes(&tok.pretok_style));

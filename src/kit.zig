@@ -217,6 +217,7 @@ pub const blocks = struct {
     pub const embedding = @import("sdk/blocks/embedding.zig");
     pub const linear = struct {
         pub const fused_rows = @import("sdk/blocks/linear/fused_rows.zig");
+        pub const lm_head_argmax = @import("sdk/blocks/linear/lm_head_argmax.zig");
         pub const prefill_dq_gemm = @import("sdk/blocks/linear/prefill_dq_gemm.zig");
         pub const qmatmul = @import("sdk/blocks/linear/qmatmul.zig");
         pub const qmv_rows = @import("sdk/blocks/linear/qmv_rows.zig");

@@ -17,6 +17,7 @@ const qmv_rows = @import("qmv_rows.zig");
 const vp = @import("verify_projection.zig");
 const vq = @import("verify_qmm.zig");
 const vqn = @import("verify_qmm_nax.zig");
+const lm_head_argmax = @import("lm_head_argmax.zig");
 
 const spec = kc.spec;
 const metal = kc.metal;
@@ -548,9 +549,387 @@ pub fn register(set: *kc.Set) !void {
         const q = Qmm.init(a, &nax_launch, .nax, c[0], c[1], c[2]);
         try set.add(Qmm, q, qmmSpec(std.fmt.comptimePrint("vqmm nax bf16 ({d} rows, {d}-bit g{d})", .{ c[2], c[0], c[1] }), q, nax_served, null), null);
     }
+
+    // Fused LM-head + argmax (Stage 1 + Stage 2) across dense BF16/FP16 and affine 4/8-bit g32/64/128, MASK=0/1, MB=1/4/8/16.
+    const lha_served: []const Shape = &.{ .{ .rows = 1, .n = 512, .k = 256 }, .{ .rows = 4, .n = 512, .k = 256 }, .{ .rows = 8, .n = 512, .k = 256 }, .{ .rows = 16, .n = 512, .k = 256 } };
+    inline for (.{
+        .{ mlx.mlx_dtype.bfloat16, false, 16, 32, false, "dense bf16" },
+        .{ mlx.mlx_dtype.bfloat16, false, 16, 32, true, "dense bf16, mask" },
+        .{ mlx.mlx_dtype.float16, false, 16, 32, false, "dense f16" },
+        .{ mlx.mlx_dtype.bfloat16, true, 4, 32, false, "4-bit g32 bf16" },
+        .{ mlx.mlx_dtype.bfloat16, true, 4, 64, false, "4-bit g64 bf16" },
+        .{ mlx.mlx_dtype.bfloat16, true, 4, 64, true, "4-bit g64 bf16, mask" },
+        .{ mlx.mlx_dtype.bfloat16, true, 4, 128, false, "4-bit g128 bf16" },
+        .{ mlx.mlx_dtype.bfloat16, true, 8, 32, false, "8-bit g32 bf16" },
+        .{ mlx.mlx_dtype.bfloat16, true, 8, 64, false, "8-bit g64 bf16" },
+        .{ mlx.mlx_dtype.bfloat16, true, 8, 64, true, "8-bit g64 bf16, mask" },
+        .{ mlx.mlx_dtype.float16, true, 8, 128, false, "8-bit g128 f16" },
+    }) |c| {
+        try set.add(LmHeadArgmaxS1, LmHeadArgmaxS1.init(a, c[0], c[1], c[2], c[3], c[4]), .{
+            .name = "lm_head_argmax stage1 (" ++ c[5] ++ ")",
+            .accum = .none,
+            .depth = host.depthOne,
+            .out = .f32,
+            .nan = .{ .stated = "planted NaN in X propagates deterministically into PART_VAL" },
+            .tiles = .{ .{}, .{}, .{} },
+            .served = lha_served,
+        }, null);
+    }
+    try set.add(LmHeadArgmaxS2, LmHeadArgmaxS2.init(a), .{
+        .name = "lm_head_argmax stage2 (partial argmax reduce)",
+        .accum = .none,
+        .depth = host.depthOne,
+        .out = .f32,
+        .nan = .{ .stated = "planted NaN in PART_VAL propagates deterministically to lowest-index NaN shard" },
+        .tiles = .{ .{}, .{}, .{} },
+        .served = &.{ .{ .rows = 1, .n = 64, .k = 1 }, .{ .rows = 8, .n = 512, .k = 1 }, .{ .rows = 16, .n = 512, .k = 1 } },
+    }, null);
+    // NAX Stage 1 (`lm_head_argmax_nax.metal`, BM=8/16, BN=32, BK=64) across dense BF16/FP16 + MASK=0/1.
+    const lha_nax_served: []const Shape = &.{ .{ .rows = 4, .n = 512, .k = 256 }, .{ .rows = 8, .n = 512, .k = 256 }, .{ .rows = 16, .n = 512, .k = 256 } };
+    inline for (.{
+        .{ mlx.mlx_dtype.bfloat16, false, 16, 32, false, "dense bf16" },
+        .{ mlx.mlx_dtype.bfloat16, false, 16, 32, true, "dense bf16, mask" },
+        .{ mlx.mlx_dtype.float16, false, 16, 32, false, "dense f16" },
+    }) |c| {
+        try set.add(LmHeadArgmaxS1, LmHeadArgmaxS1.initNax(a, c[0], c[1], c[2], c[3], c[4]), .{
+            .name = "lm_head_argmax_nax stage1 (" ++ c[5] ++ ")",
+            .accum = .none,
+            .depth = host.depthOne,
+            .out = .f32,
+            .nan = .{ .stated = "planted NaN in X propagates deterministically into PART_VAL" },
+            .nax = true,
+            .tiles = .{ .{}, .{}, .{} },
+            .served = lha_nax_served,
+        }, null);
+    }
 }
 
+const lha_stage1_launch = metal.Launch{
+    .name = "msv_lm_head_argmax",
+    .inputs = &.{ "X", "W", "SC", "BI", "SUPPRESS", "PARAMS" },
+    .outputs = &.{ "PART_VAL", "PART_IDX" },
+    .source = lm_head_argmax.STAGE1_SOURCE,
+    .tg_bytes = 8 * 16 * 8,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+const lha_stage1_nax_launch = metal.Launch{
+    .name = "msv_lm_head_argmax_nax",
+    .inputs = &.{ "X", "W", "SC", "BI", "SUPPRESS", "PARAMS" },
+    .outputs = &.{ "PART_VAL", "PART_IDX" },
+    .source = lm_head_argmax.STAGE1_NAX_SOURCE,
+    .header = lm_head_argmax.STAGE1_NAX_HEADER,
+    .tg_bytes = 6272,
+    .m1 = 1024,
+    .m2 = 1024,
+    .offline = false,
+    .min_gen = 17,
+};
+
+const lha_stage2_launch = metal.Launch{
+    .name = "msv_lm_head_argmax_stage2",
+    .inputs = &.{ "PART_VAL", "PART_IDX", "PARAMS" },
+    .outputs = &.{"OUT"},
+    .source = lm_head_argmax.STAGE2_SOURCE,
+    .tg_bytes = 8 * 8,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+const LmHeadArgmaxS1 = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch = &lha_stage1_launch,
+    arena: std.heap.ArenaAllocator,
+    dt: mlx.mlx_dtype,
+    quant: bool,
+    bits: u32,
+    gs: u32,
+    mask: bool,
+    nax: bool = false,
+    shape: Shape = undefined,
+    args: [6]mlx.mlx_array = undefined,
+    want_val: []f64 = &.{},
+    want_idx: []i32 = &.{},
+    msg: [256]u8 = undefined,
+
+    const Self = @This();
+
+    fn init(a: std.mem.Allocator, dt: mlx.mlx_dtype, quant: bool, bits: u32, gs: u32, mask: bool) Self {
+        return .{ .rig = metal.Rig.init(a), .arena = .init(a), .dt = dt, .quant = quant, .bits = bits, .gs = gs, .mask = mask };
+    }
+
+    fn initNax(a: std.mem.Allocator, dt: mlx.mlx_dtype, quant: bool, bits: u32, gs: u32, mask: bool) Self {
+        return .{ .rig = metal.Rig.init(a), .launch = &lha_stage1_nax_launch, .arena = .init(a), .dt = dt, .quant = quant, .bits = bits, .gs = gs, .mask = mask, .nax = true };
+    }
+
+    pub fn deinit(self: *Self) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    pub fn geometry(self: *const Self, shape: Shape) ?metal.Geometry {
+        const m: c_int = @intCast(shape.rows);
+        const vocab: c_int = @intCast(shape.n);
+        const h: c_int = @intCast(shape.k);
+        if (m < 1 or m > lm_head_argmax.max_rows or vocab < 8 or h < 32 or @rem(h, 32) != 0) return null;
+        if (self.nax and @rem(h, 64) != 0) return null;
+        if (self.quant and @rem(h, @as(c_int, @intCast(self.gs))) != 0) return null;
+        const groups = if (self.nax) lm_head_argmax.groupsForNax(vocab) else lm_head_argmax.groupsFor(vocab);
+        const tg: c_int = if (self.nax) 128 else 256;
+        var g = metal.Geometry{ .grid = .{ tg * groups, 1, 1 }, .tg = .{ tg, 1, 1 } };
+        g.out(&.{ m, groups }, .float32);
+        g.out(&.{ m, groups }, .int32);
+        g.dtype("T", self.dt);
+        g.int("QUANT", @intFromBool(self.quant));
+        g.int("BITS", self.bits);
+        g.int("GS", self.gs);
+        g.int("MASK", @intFromBool(self.mask));
+        if (self.nax) {
+            g.int("BM", lm_head_argmax.naxRowBucket(m));
+        } else {
+            g.int("MB", lm_head_argmax.rowBucket(m));
+        }
+        return g;
+    }
+
+    pub fn prepare(self: *Self, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        self.rig.reset();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const m: usize = shape.rows;
+        const vocab: usize = shape.n;
+        const h: usize = shape.k;
+        const groups: usize = @intCast(if (self.nax) lm_head_argmax.groupsForNax(@intCast(vocab)) else lm_head_argmax.groupsFor(@intCast(vocab)));
+        const elem: spec.Elem = if (self.dt == .float16) .f16 else .bf16;
+
+        const x_f = try a.alloc(f64, m * h);
+        for (x_f) |*v| v.* = spec.roundTo(elem, (rng.float(f64) * 2.0 - 1.0) * 0.5);
+        if (fill == .nonfinite) x_f[0] = std.math.nan(f64);
+        const x_arr = try self.rig.input(self.dt, &.{ @intCast(m), @intCast(h) }, x_f);
+
+        const w_deq = try a.alloc(f64, vocab * h);
+        var w_arr: mlx.mlx_array = undefined;
+        var sc_arr: mlx.mlx_array = undefined;
+        var bi_arr: mlx.mlx_array = undefined;
+        if (!self.quant) {
+            for (w_deq) |*v| v.* = spec.roundTo(elem, (rng.float(f64) * 2.0 - 1.0) * 0.35);
+            w_arr = try self.rig.input(self.dt, &.{ @intCast(vocab), @intCast(h) }, w_deq);
+            sc_arr = w_arr;
+            bi_arr = w_arr;
+        } else {
+            var aff = host.Affine{ .bits = self.bits, .gs = self.gs, .n = 0, .k = 0 };
+            defer aff.deinit(a);
+            try aff.fill(a, rng, vocab, h, self.dt, false);
+            for (0..vocab) |r| {
+                for (0..h) |c| {
+                    const g_idx = r * (h / self.gs) + c / self.gs;
+                    w_deq[r * h + c] = @as(f64, @floatFromInt(aff.codes[r * h + c])) * aff.scales[g_idx] + aff.biases[g_idx];
+                }
+            }
+            w_arr = try self.rig.input(.uint32, &.{ @intCast(vocab), @intCast(h * self.bits / 32) }, aff.words);
+            sc_arr = try self.rig.input(self.dt, &.{ @intCast(vocab), @intCast(h / self.gs) }, aff.scales);
+            bi_arr = try self.rig.input(self.dt, &.{ @intCast(vocab), @intCast(h / self.gs) }, aff.biases);
+        }
+
+        const mask_b = try a.alloc(bool, vocab);
+        for (mask_b, 0..) |*mb, i| mb.* = self.mask and (i % 7 == 0);
+        const mask_arr = if (self.mask)
+            try self.rig.inputRaw(.bool_, &.{@intCast(vocab)}, std.mem.sliceAsBytes(mask_b))
+        else
+            try self.rig.inputRaw(.bool_, &.{1}, &.{0});
+
+        const params_i = [2]i32{ @intCast(vocab), @intCast(groups) };
+        const p_arr = try self.rig.inputRaw(.int32, &.{2}, std.mem.sliceAsBytes(&params_i));
+        self.args = .{ x_arr, w_arr, sc_arr, bi_arr, mask_arr, p_arr };
+
+        self.want_val = try a.alloc(f64, m * groups);
+        self.want_idx = try a.alloc(i32, m * groups);
+        const align_v: usize = if (self.nax) 32 else 8;
+        const v_per_tg: usize = (((vocab + groups - 1) / groups) + (align_v - 1)) & ~(align_v - 1);
+        for (0..m) |r| {
+            for (0..groups) |tg| {
+                var bv: f64 = -std.math.inf(f64);
+                var bi: i32 = 0;
+                const v_start = tg * v_per_tg;
+                const v_end = @min(vocab, v_start + v_per_tg);
+                for (v_start..v_end) |vi| {
+                    if (self.mask and mask_b[vi]) continue;
+                    var acc: f64 = 0.0;
+                    for (0..h) |c| acc += x_f[r * h + c] * w_deq[vi * h + c];
+                    if (std.math.isNan(acc)) {
+                        if (!std.math.isNan(bv) or @as(i32, @intCast(vi)) < bi) {
+                            bv = acc;
+                            bi = @intCast(vi);
+                        }
+                    } else if (!std.math.isNan(bv) and (acc > bv or (acc == bv and @as(i32, @intCast(vi)) < bi))) {
+                        bv = acc;
+                        bi = @intCast(vi);
+                    }
+                }
+                self.want_val[r * groups + tg] = bv;
+                self.want_idx[r * groups + tg] = bi;
+            }
+        }
+        return true;
+    }
+
+    pub fn run(self: *Self) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const Self) usize {
+        const groups: usize = @intCast(if (self.nax) lm_head_argmax.groupsForNax(@intCast(self.shape.n)) else lm_head_argmax.groupsFor(@intCast(self.shape.n)));
+        return self.shape.rows * groups;
+    }
+
+    pub fn reference(self: *const Self, want: []f64, mag: []f64) !void {
+        for (want, mag, self.want_val) |*w, *m, v| {
+            w.* = v;
+            m.* = @abs(v);
+        }
+    }
+
+    pub fn check(self: *Self, gate: kc.gates.Gate) !?[]const u8 {
+        const n = self.count();
+        const got_v = mlx.mlx_array_data_float32(self.rig.output(0)).?[0..n];
+        if (gate == .nonfinite) {
+            for (got_v) |v| if (std.math.isNan(v)) return null;
+            return "planted NaN did not propagate into PART_VAL";
+        }
+        for (got_v, self.want_val, 0..) |g, w, i| {
+            if (std.math.isNan(g)) return "unexpected NaN in PART_VAL";
+            if (@abs(@as(f64, g) - w) > 5e-3 * @max(1.0, @abs(w))) {
+                return std.fmt.bufPrint(&self.msg, "part_val[{d}] got={d:.5} want={d:.5}", .{ i, g, w }) catch "part_val mismatch";
+            }
+        }
+        return null;
+    }
+};
+
+const LmHeadArgmaxS2 = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch = &lha_stage2_launch,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    args: [3]mlx.mlx_array = undefined,
+    want_idx: []i32 = &.{},
+    msg: [256]u8 = undefined,
+
+    const Self = @This();
+
+    fn init(a: std.mem.Allocator) Self {
+        return .{ .rig = metal.Rig.init(a), .arena = .init(a) };
+    }
+
+    pub fn deinit(self: *Self) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    pub fn geometry(_: *const Self, shape: Shape) ?metal.Geometry {
+        const m: c_int = @intCast(shape.rows);
+        const groups: c_int = @intCast(shape.n);
+        if (m < 1 or m > lm_head_argmax.max_rows or groups < 1 or groups > lm_head_argmax.max_groups) return null;
+        var g = metal.Geometry{ .grid = .{ 256, m, 1 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{m}, .int32);
+        return g;
+    }
+
+    pub fn prepare(self: *Self, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        self.rig.reset();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const m = shape.rows;
+        const groups = shape.n;
+        const vals = try a.alloc(f64, m * groups);
+        const idxs = try a.alloc(i32, m * groups);
+        for (vals, idxs, 0..) |*v, *id, i| {
+            v.* = spec.roundTo(.f32, (rng.float(f64) * 2.0 - 1.0) * 10.0);
+            id.* = @intCast(i * 3 + 1);
+        }
+        if (fill == .nonfinite) vals[0] = std.math.nan(f64);
+        const pv = try self.rig.input(.float32, &.{ @intCast(m), @intCast(groups) }, vals);
+        const pi = try self.rig.inputRaw(.int32, &.{ @intCast(m), @intCast(groups) }, std.mem.sliceAsBytes(idxs));
+        const p_arr = try self.rig.inputRaw(.int32, &.{1}, std.mem.sliceAsBytes(&[_]i32{@intCast(groups)}));
+        self.args = .{ pv, pi, p_arr };
+
+        self.want_idx = try a.alloc(i32, m);
+        for (0..m) |r| {
+            var bv: f64 = -std.math.inf(f64);
+            var bi: i32 = 0;
+            for (0..groups) |g| {
+                const v = vals[r * groups + g];
+                const id = idxs[r * groups + g];
+                if (std.math.isNan(v)) {
+                    if (!std.math.isNan(bv) or id < bi) {
+                        bv = v;
+                        bi = id;
+                    }
+                } else if (!std.math.isNan(bv) and (v > bv or (v == bv and id < bi))) {
+                    bv = v;
+                    bi = id;
+                }
+            }
+            self.want_idx[r] = bi;
+        }
+        return true;
+    }
+
+    pub fn run(self: *Self) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const Self) usize {
+        return self.shape.rows;
+    }
+
+    pub fn reference(self: *const Self, want: []f64, mag: []f64) !void {
+        for (want, mag, self.want_idx) |*w, *m, id| {
+            w.* = @floatFromInt(id);
+            m.* = @abs(w.*);
+        }
+    }
+
+    pub fn check(self: *Self, _: kc.gates.Gate) !?[]const u8 {
+        const got = mlx.mlx_array_data_int32(self.rig.output(0)).?[0..self.shape.rows];
+        for (got, self.want_idx, 0..) |g, w, i| {
+            if (g != w) return std.fmt.bufPrint(&self.msg, "row[{d}] got={d} want={d}", .{ i, g, w }) catch "idx mismatch";
+        }
+        return null;
+    }
+};
+
 // ── tests ──
+
+test {
+    _ = @import("lm_head_argmax.zig");
+}
+
+test "kernel contract linear: lm_head_argmax gates 1-4 and wrapper parity" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try register(&set);
+    var mine: std.ArrayList(kc.gates.Kernel) = .empty;
+    defer mine.deinit(a);
+    for (set.kernels.items) |k| {
+        if (std.mem.startsWith(u8, k.spec.name, "lm_head_argmax")) try mine.append(a, k);
+    }
+    try std.testing.expect(mine.items.len >= 12);
+    var t: kc.gates.Tally = .{};
+    try kc.gates.runAll(a, mine.items, 0xc0de, &t);
+    try std.testing.expectEqual(@as(usize, 0), t.problems());
+}
 
 test "kernel contract linear: each declared launch is the shipped wrapper's, byte for byte" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
@@ -559,6 +938,7 @@ test "kernel contract linear: each declared launch is the shipped wrapper's, byt
     defer set.deinit();
     try register(&set);
     for (set.kernels.items) |k| {
+        if (std.mem.startsWith(u8, k.spec.name, "lm_head_argmax")) continue;
         const t: *Qmm = @ptrCast(@alignCast(k.ctx));
         if (t.lane == .coarse) continue;
         if ((t.lane == .nax or t.lane == .wide) and !vp.verifySharedCapable()) continue;

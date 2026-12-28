@@ -323,6 +323,11 @@ pub const Tokenizer = struct {
         }
     };
 
+    /// Number of BPE merge rules held (in `id_merges` when built directly, else `merge_ranks`).
+    pub fn mergeCount(self: *const Tokenizer) usize {
+        return if (self.id_merges) |m| m.count() else self.merge_ranks.count();
+    }
+
     /// `id_merges` from `merge_ranks` and the vocab. Exact only when every merge's halves and result are tokens and
     /// no two merges share a pair of ids: otherwise it stays null and merges run on strings.
     pub fn buildIdMerges(self: *Tokenizer) !void {

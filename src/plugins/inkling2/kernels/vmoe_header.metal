@@ -38,13 +38,13 @@ inline void msv_ink2_vmoe_dequant16(
     } else if constexpr (FMT == 2) {
         const uint4 q = *(const device uint4*)(WQ + abs_row * wpr + c * 4u);
         const uint e = uint(WS_u8[abs_row * spr + (c >> 1)]);
-        const float sc = as_type<float>(e == 0u ? 0x400000u : (e << 23)) * 256.0f;
+        const float sc = as_type<float>(e == 0u ? 0x400000u : (e << 23));
         const uint words[4] = {q.x, q.y, q.z, q.w};
         #pragma clang loop unroll(full)
         for (int i = 0; i < 4; ++i) {
             const float2 a = mlxserve_e4m3x2(words[i]);
             const float2 b = mlxserve_e4m3x2(words[i] >> 8);
-            dst4[i] = vec<T, 4>(float4(a.x, b.x, a.y, b.y) * sc);
+            dst4[i] = vec<T, 4>((float4(a.x, b.x, a.y, b.y) * 256.0f) * sc);
         }
     } else {
         const device uchar* arow = (const device uchar*)WQ + abs_row * wbr;
@@ -88,4 +88,72 @@ inline void msv_ink2_vmoe_dequant16(
             }
         }
     }
+}
+
+// 6 KB (5 TGs/core on M5) cooperative NAX matmul2d(BM, 32, 64) over one expert tile (`BN=32, BK=64, NSG=4`).
+// Caller provides `W_tile` [32 * 64], `X_tile` [16 * 64], and `C_buf` [BM * 32] (aliasing `W_tile`).
+template <typename T, typename S, int BM, int FMT, int BITS, int GS>
+inline void msv_ink2_vmoe_nax_gemm(
+    const device T* X_buf,
+    const device uint* WQ,
+    const device uchar* WS_u8,
+    const device S* WS_aff,
+    const device S* WB_aff,
+    const threadgroup uint* tg_idx,
+    threadgroup T* W_tile,
+    threadgroup T* X_tile,
+    threadgroup float* C_buf,
+    size_t w_base_row,
+    uint cnt,
+    uint k_dim,
+    uint wpr,
+    uint wbr,
+    uint spr,
+    uint tid) {
+    using namespace metal;
+    using namespace mpp::tensor_ops;
+
+    for (uint idx = tid; idx < uint(BM) * 64u; idx += 128u) {
+        if ((idx >> 6) >= cnt) X_tile[idx] = T(0);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr auto desc = matmul2d_descriptor(
+        BM, 32, 64, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, metal::execution_simdgroups<4>> op;
+
+    tensor<threadgroup T, dextents<int, 2>, tensor_inline> A(
+        X_tile, dextents<int, 2>{64, BM}, array<int, 2>{1, 64});
+    tensor<threadgroup T, dextents<int, 2>, tensor_inline> B(
+        W_tile, dextents<int, 2>{64, 32}, array<int, 2>{1, 64});
+
+    auto tA = A.template slice<64, BM>(0, 0);
+    auto tB = B.template slice<64, 32>(0, 0);
+    auto ct_c = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < ct_c.get_capacity(); ++i) ct_c[i] = 0.0f;
+
+    const uint wr = tid >> 2;
+    const uint wc = (tid & 3u) << 4;
+    const size_t w_abs_row = w_base_row + size_t(wr);
+    threadgroup T* wdst = W_tile + wr * 64u + wc;
+
+    for (uint k0 = 0; k0 < k_dim; k0 += 64u) {
+        for (uint xr = tid >> 4; xr < cnt; xr += 8u) {
+            const uint xc = (tid & 15u) << 2;
+            *(threadgroup vec<T, 4>*)(X_tile + xr * 64u + xc) =
+                *(const device vec<T, 4>*)(X_buf + size_t(tg_idx[xr]) * size_t(k_dim) + k0 + xc);
+        }
+        msv_ink2_vmoe_dequant16<T, S, FMT, BITS, GS>(
+            WQ, WS_u8, WS_aff, WB_aff, w_abs_row, k0 + wc, wpr, wbr, spr, wdst);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        op.run(tA, tB, ct_c);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    tensor<threadgroup float, dextents<int, 2>, tensor_inline> C(
+        C_buf, dextents<int, 2>{32, BM}, array<int, 2>{1, 32});
+    ct_c.store(C.template slice<32, BM>(0, 0));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 }
