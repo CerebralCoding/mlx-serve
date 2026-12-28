@@ -221,6 +221,40 @@ struct Fp4Q {
   }
 };
 
+// MXFP8: e4m3 bytes under an e8m0 scale per 32, no biases (the bias pointer is a dummy).
+// Decoded as MLX's fp8_e4m3 / fp8_e8m0 do: e4m3 via half bit-placement * 256, then * e8m0 in fp32.
+template <typename T, int GS>
+struct Mxfp8Q {
+  using WT = T;
+  STEEL_CONST int kBits = 8;
+  STEEL_CONST int kGroup = GS;
+  const device uint8_t* scales;
+  const device T* biases;
+
+  struct P {
+    float s;
+  };
+
+  METAL_FUNC void advance(const size_t n) thread {
+    scales += n;
+  }
+  METAL_FUNC P params(const int g) const thread {
+    return P{mlxserve_fp4_e8m0(uint(scales[g]))};
+  }
+  METAL_FUNC static WT dq(thread const P& p, const uint32_t q) {
+    return static_cast<WT>(p.s * mlxserve_fp4_e4m3(q));
+  }
+  METAL_FUNC static vec<WT, 4> dq4(thread const P& p, const uint32_t w) {
+    const float2 lo = float2(mlxserve_e4m3x2_h(w)) * 256.0f;
+    const float2 hi = float2(mlxserve_e4m3x2_h(w >> 8)) * 256.0f;
+    return vec<WT, 4>(
+        static_cast<WT>(p.s * lo.x),
+        static_cast<WT>(p.s * hi.x),
+        static_cast<WT>(p.s * lo.y),
+        static_cast<WT>(p.s * hi.y));
+  }
+};
+
 // Weight-tile loader: loader thread lid owns row lid / kTPR of the
 // kBN x BK tile and the kVPT values from column (lid % kTPR) * kVPT, in
 // kNG chunks that each lie in one quantization group. fetch() reads the
@@ -349,12 +383,16 @@ struct TileLoader {
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < kWords; i++) {
       if (col + i * kPer < k_valid) {
-        vec<WT, kPer> v;
-        STEEL_PRAGMA_UNROLL
-        for (short j = 0; j < kPer; j++) {
-          v[j] = Q::dq(p[i / kWPG], (raw[i] >> (kBits * j)) & kMask);
+        if constexpr (metal::is_same_v<Q, Mxfp8Q<WT, kGroup>>) {
+          *(threadgroup vec<WT, 4>*)(dst + i * 4) = Q::dq4(p[i / kWPG], raw[i]);
+        } else {
+          vec<WT, kPer> v;
+          STEEL_PRAGMA_UNROLL
+          for (short j = 0; j < kPer; j++) {
+            v[j] = Q::dq(p[i / kWPG], (raw[i] >> (kBits * j)) & kMask);
+          }
+          *(threadgroup vec<WT, kPer>*)(dst + i * kPer) = v;
         }
-        *(threadgroup vec<WT, kPer>*)(dst + i * kPer) = v;
       }
     }
   }

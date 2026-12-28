@@ -2411,7 +2411,7 @@ pub fn moeNaxUp(g: *Graph, x: Array, rmap: Array, bank: anytype, esc: Array, sel
     const n_full = ws[1];
     const half_n = @divExact(n_full, 2);
     const k = ops.shape(x)[2];
-    const mx = bank.qp.mode.isFp4();
+    const mx = bank.qp.mode.isFp4() or bank.qp.mode == .mxfp8;
     const scaled = esc.ctx != null;
     const cols = @divTrunc(n_full + 63, 64);
     const grid_x = if (p.gx > 0) p.gx else cols;
@@ -2450,6 +2450,7 @@ fn naxPrefillBankOk(bank: anytype) bool {
     return switch (bank.qp.mode) {
         .nvfp4 => bank.qp.bits == 4 and bank.qp.group_size == 16 and ops.dtype(bank.s) == .uint8,
         .mxfp4 => bank.qp.bits == 4 and bank.qp.group_size == 32 and ops.dtype(bank.s) == .uint8,
+        .mxfp8 => bank.qp.bits == 8 and bank.qp.group_size == 32 and ops.dtype(bank.s) == .uint8,
         .affine => (bank.qp.bits == 2 or bank.qp.bits == 3 or bank.qp.bits == 4 or bank.qp.bits == 8) and
             (bank.qp.group_size == 32 or bank.qp.group_size == 64 or bank.qp.group_size == 128) and
             ops.dtype(bank.s) == .bfloat16 and bank.b.ctx != null and ops.dtype(bank.b) == .bfloat16,
@@ -2477,7 +2478,7 @@ fn moeNaxPrefill(g: *Graph, L: *const Layer, cfg: *const Config, x: Array, idx: 
     const inverse = si[2];
 
     const x_rows = try g.reshape(x, &.{ s, 1, hidden });
-    const gu_mx = L.gate_up.qp.mode.isFp4();
+    const gu_mx = L.gate_up.qp.mode.isFp4() or L.gate_up.qp.mode == .mxfp8;
     if (!gather_qmm_nax.promptSupported(x_rows, L.gate_up.w, L.gate_up.s, L.gate_up.b, sel, L.gate_up.qp.bits, L.gate_up.qp.group_size, gu_mx, rmap)) return null;
     const p_up = gather_qmm_nax.plan(n, @intCast(cfg.num_experts), hidden, 2 * inter, false);
     const raw_tiles = try gather_qmm_nax.scanTiles(sel, n, @intCast(cfg.num_experts), p_up.bm, g.s);
@@ -2488,7 +2489,7 @@ fn moeNaxPrefill(g: *Graph, L: *const Layer, cfg: *const Config, x: Array, idx: 
         .max_tiles = raw_tiles.max_tiles,
     };
     const act = try moeNaxUp(g, x_rows, rmap, &L.gate_up, L.gate_up_scale, sel, caps, tiles, p_up);
-    const dn_mx = L.down.qp.mode.isFp4();
+    const dn_mx = L.down.qp.mode.isFp4() or L.down.qp.mode == .mxfp8;
     const dn = if (try gather_qmm_nax.sortedGatherPromptWithTiles(act, L.down.w, L.down.s, L.down.b, sel, tiles, p_up.bm, L.down.qp.bits, L.down.qp.group_size, dn_mx, true, g.s)) |got|
         try g.adopt(got)
     else

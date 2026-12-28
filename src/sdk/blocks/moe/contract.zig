@@ -56,7 +56,7 @@ const TOPK: usize = 8;
 /// GLM-5-Next's SwiGLU clamp.
 const LIMIT: u32 = 10;
 
-const Fmt = enum { affine, nvfp4, mxfp4 };
+const Fmt = enum { affine, nvfp4, mxfp4, mxfp8 };
 const Kind = enum { qmv, gateup, gateup_rows, down, down_rows };
 
 const aff_in = [_][*:0]const u8{ "x", "w_q", "scales", "biases", "inds", "K_size", "N_size" };
@@ -130,6 +130,23 @@ const Bank = struct {
         b.aff.k = k;
         b.codes = try a.alloc(u8, rows * k);
         b.sc = try a.alloc(u8, rows * k / b.aff.gs);
+        if (b.fmt == .mxfp8) {
+            if (stress) {
+                for (b.codes, 0..) |*c, i| c.* = if ((i % 3) == 0) 0x00 else 0x38;
+                for (0..rows) |r| {
+                    const row = b.codes[r * k ..][0..k];
+                    for (0..k / 2) |j| row[k - 1 - j] = row[j];
+                }
+                @memset(b.sc, 127);
+            } else {
+                for (b.codes) |*c| c.* = host.e4m3Code(rng, -3, 2, true);
+                for (b.sc) |*s| s.* = 121 + rng.uintLessThan(u8, 7);
+            }
+            b.words = try host.packAffine(a, b.codes, rows, k, 8);
+            b.scf = try a.alloc(f64, b.sc.len);
+            for (b.scf, b.sc) |*o, s| o.* = @floatFromInt(s);
+            return;
+        }
         rng.bytes(b.codes);
         for (b.codes) |*c| c.* &= 15;
         const nv = b.fmt == .nvfp4;
@@ -154,6 +171,11 @@ const Bank = struct {
             return @as(f64, @floatFromInt(b.aff.codes[at])) * b.aff.scales[g] + b.aff.biases[g];
         }
         const s = b.sc[at / b.aff.gs];
+        if (b.fmt == .mxfp8) {
+            const c = b.codes[at];
+            if (s == 0xff or (c & 0x7f) == 0x7f) return std.math.nan(f64);
+            return host.e4m3(c) * host.e8m0(s);
+        }
         if (b.fmt == .mxfp4) return if (s == 0xff) std.math.nan(f64) else host.e2m1(b.codes[at]) * host.e8m0(s);
         if (s & 0x7f == 0x7f) return std.math.nan(f64);
         return host.e2m1(b.codes[at]) * host.e4m3(s);
@@ -182,7 +204,7 @@ const Bank = struct {
             };
         }
         return .{
-            try rig.input(.uint32, &.{ e, nn, @intCast(k / 8) }, b.words),
+            try rig.input(.uint32, &.{ e, nn, @intCast(if (b.fmt == .mxfp8) k / 4 else k / 8) }, b.words),
             try rig.input(.uint8, &.{ e, nn, @intCast(k / b.aff.gs) }, b.scf),
             .{ .ctx = null },
         };
@@ -213,6 +235,7 @@ fn modeOf(f: Fmt) QuantMode {
         .affine => .affine,
         .nvfp4 => .nvfp4,
         .mxfp4 => .mxfp4,
+        .mxfp8 => .mxfp8,
     };
 }
 
@@ -2609,6 +2632,7 @@ const GqmmNax = struct {
             .affine => "affine",
             .nvfp4 => "nvfp4",
             .mxfp4 => "mxfp4",
+            .mxfp8 => "mxfp8",
         };
         const bias: mlx.mlx_array = if (self.mx()) .{ .ctx = null } else self.args[3 + 3 * bi];
         var y = mlx.mlx_array_new();
@@ -2684,11 +2708,13 @@ fn registerNax(set: *kc.Set) !void {
         .{ .name = "gather_qmm_nax bf16 (2-bit g64)", .f = .affine, .bits = 2, .gs = 64, .served = plans[0..2] },
         .{ .name = "gather_qmm_nax bf16 (MXFP4)", .f = .mxfp4, .bits = 4, .gs = 32, .served = plans[0..2] },
         .{ .name = "gather_qmm_nax bf16 (NVFP4)", .f = .nvfp4, .bits = 4, .gs = 16, .served = plans[0..2] },
+        .{ .name = "gather_qmm_nax bf16 (MXFP8)", .f = .mxfp8, .bits = 8, .gs = 32, .served = plans[0..2] },
     };
     for (cases) |c| try set.add(GqmmNax, .init(a, .mm, c.f, c.bits, c.gs, 32), .{ .name = c.name, .accum = .f32, .depth = gqDepth, .out = .bf16, .replaces = gather, .served = c.served }, null);
     // Mapped rows are tokens (four routed rows each): the plain plans' first two, then the paired plans: db 64,
     // seg 96 x 128 with 32 groups (K under 1024), seg 128 x 128 with the pad (K 1024).
     try set.add(GqmmNax, .init(a, .mapped, .affine, 4, 64, 32), .{ .name = "gather_qmm_nax mapped bf16 (4-bit g64)", .accum = .f32, .depth = gqDepth, .out = .bf16, .replaces = "take (the row map) -> " ++ gather, .served = &.{ .{ .rows = 256, .n = 128, .k = 256 }, .{ .rows = 1024, .n = 128, .k = 512 } } }, null);
+    try set.add(GqmmNax, .init(a, .mapped, .mxfp8, 8, 32, 32), .{ .name = "gather_qmm_nax mapped bf16 (MXFP8)", .accum = .f32, .depth = gqDepth, .out = .bf16, .replaces = "take (the row map) -> " ++ gather, .served = &.{ .{ .rows = 256, .n = 128, .k = 256 }, .{ .rows = 1024, .n = 128, .k = 512 } } }, null);
     const paired: []const Shape = &.{ .{ .rows = 512, .n = 128, .k = 512 }, .{ .rows = 960, .n = 128, .k = 512 }, .{ .rows = 1024, .n = 128, .k = 1024 } };
     const chain = "take (the row map) -> " ++ gather ++ " for gate and up -> sigmoid -> multiply -> multiply";
     try set.add(GqmmNax, .init(a, .paired, .affine, 4, 64, 32), .{ .name = "gather_qmm_nax paired bf16 (4-bit g64)", .accum = .f32, .depth = gqDepth, .out = .bf16, .replaces = chain, .served = paired }, null);
